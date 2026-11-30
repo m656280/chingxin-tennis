@@ -132,6 +132,7 @@ const historicalMonthly = {membershipYear:2026, membershipType:'monthly',
 const resigned2026 = {...annual2026, status:'resigned'};
 for (const [date, periods, allowed] of [
   ['2026-12-01', [resigned2026, period2027], false],
+  ['2026-12-01', [{...annual2026, status:'cancelled', restoredWithoutPayment:true}, period2027], false],
   ['2027-01-01', [resigned2026, period2027], true],
   ['2026-12-01', [{...period2027, status:'resigned'}], true],
   ['2026-12-01', [historicalMonthly, annual2026, period2027], true],

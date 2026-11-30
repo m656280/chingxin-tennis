@@ -525,7 +525,8 @@ function evaluateMembershipAccess(member, date, periods, options) {
   // Compatibility is deliberately limited to 2026. A members cache value
   // extending into 2027 must never grant 2027+ access without a period.
   if (date <= LEGACY_MEMBERSHIP_FALLBACK_END) {
-    if ((periods || []).some((period) => period.status === 'resigned' &&
+    if ((periods || []).some((period) => (period.status === 'resigned' ||
+        (period.status === 'cancelled' && period.restoredWithoutPayment === true)) &&
         Number(period.membershipYear || String(period.startDate || '').slice(0, 4)) ===
           Number(date.slice(0, 4)))) {
       return {allowed: false, reason: 'year_resigned', source: ''};
@@ -5039,8 +5040,11 @@ async function mutateMembershipYearDecision(request, action) {
     const actor = actorSnap.data() || {};
     const target = targetSnap.data() || {};
     assertMembershipManager(actorUid, actor, memberUid, target);
-    const matchingDecisions = decisionsSnap.docs.filter((doc) =>
-      Number((doc.data() || {}).membershipYear) === membershipYear);
+    const matchingDecisions = decisionsSnap.docs.filter((doc) => {
+      const decision = doc.data() || {};
+      return Number(decision.membershipYear) === membershipYear &&
+        decision.status !== 'legacy_resignation_restored';
+    });
     const resolvedDecisionSnap = decisionSnap.exists ? decisionSnap :
       matchingDecisions[0];
     if (matchingDecisions.filter((doc) =>
@@ -5150,6 +5154,7 @@ async function mutateMembershipYearStatus(request, action) {
   const membershipYear = Number(input.membershipYear);
   const reason = cleanString(input.reason, 500);
   const requestId = cleanString(input.requestId, 128);
+  const legacyAccount = action === 'restore' && input.legacyAccount === true;
   if (!memberUid || !Number.isInteger(membershipYear) ||
       !reason || !requestId) {
     throw new HttpsError('invalid-argument', '會員、年度、原因或請求識別碼不正確');
@@ -5160,19 +5165,25 @@ async function mutateMembershipYearStatus(request, action) {
   const actorUid = identity.memberUid;
   const targetKey = `${memberUid}|${membershipYear}`;
   const operationId = membershipPeriodOperationId(
-    actorUid, action, targetKey, requestId,
+    actorUid, legacyAccount ? 'restore_account' : action, targetKey, requestId,
   );
   const operationRef = bookingDb.collection('membershipPeriodOperations')
     .doc(operationId);
   const targetRef = bookingDb.collection('members').doc(memberUid);
   const periodsQuery = bookingDb.collection('membershipPeriods')
     .where('memberUid', '==', memberUid);
+  const restoredLegacyRef = bookingDb.collection('membershipYearDecisions')
+    .doc(membershipYearDecisionId(memberUid, membershipYear) + '_legacy_restore');
+  const financeQuery = bookingDb.collection('financialRecords')
+    .where('memberId', '==', memberUid);
   return bookingDb.runTransaction(async (transaction) => {
-    const [actorSnap, targetSnap, operationSnap, periodsSnap] =
+    const [actorSnap, targetSnap, operationSnap, periodsSnap, financeSnap, restoredLegacySnap] =
       await Promise.all([
         transaction.get(bookingDb.collection('members').doc(actorUid)),
         transaction.get(targetRef), transaction.get(operationRef),
         transaction.get(periodsQuery),
+        action === 'restore' && !legacyAccount ? transaction.get(financeQuery) : null,
+        action === 'restore' && !legacyAccount ? transaction.get(restoredLegacyRef) : null,
       ]);
     if (operationSnap.exists) {
       const saved = operationSnap.data() || {};
@@ -5190,14 +5201,36 @@ async function mutateMembershipYearStatus(request, action) {
     assertMembershipManager(actorUid, actor, memberUid, target);
     const periods = periodsSnap.docs.filter((doc) =>
       Number((doc.data() || {}).membershipYear) === membershipYear);
-    if (!periods.length) {
+    if (!periods.length && action === 'resign') {
       throw new HttpsError('failed-precondition', '此會員沒有指定年度資格紀錄');
     }
     const actorName = memberDisplayName(actor, actorUid);
     const now = SERVER_TS();
     const today = taipeiDateString();
     let affectedCount = 0;
-    periods.forEach((periodSnap) => {
+    const deletedAt = target.deletedAt;
+    const deletedDate = deletedAt && typeof deletedAt.toDate === 'function' ?
+      deletedAt.toDate() : new Date(deletedAt || NaN);
+    const deletedYear = Number.isFinite(deletedDate.getTime()) ?
+      Number(taipeiDateString(deletedDate).slice(0, 4)) : null;
+    if (legacyAccount) {
+      if (target.status !== 'deleted' || (deletedYear && deletedYear !== membershipYear)) {
+        throw new HttpsError('failed-precondition', '舊制離會帳號或年度已變更');
+      }
+      transaction.update(targetRef, {
+        status: 'approved', approved: true, restoredAt: now,
+        legacyResignationPreserved: true,
+        // A restored account must use paid periods, never stale legacy expiry.
+        membershipExpiry: '', expireDate: '', updatedAt: now,
+      });
+      transaction.set(bookingDb.collection('membershipPeriodAuditLogs').doc(operationId),
+        membershipPeriodAuditData(operationId, 'legacy_member_restored', '',
+          {memberUid, membershipYear}, actorUid, actorName,
+          {status: 'deleted', membershipExpiry: target.membershipExpiry || '', expireDate: target.expireDate || ''},
+          {status: 'approved', membershipExpiry: '', expireDate: ''}, reason));
+      affectedCount = 1;
+    }
+    if (!legacyAccount) periods.forEach((periodSnap) => {
       const period = periodSnap.data() || {};
       if (action === 'resign') {
         if (period.status === 'resigned') return;
@@ -5233,19 +5266,32 @@ async function mutateMembershipYearStatus(request, action) {
         );
       } else {
         if (period.status !== 'resigned') return;
-        const restoredStatus = membershipPeriodStatus(
-          period.startDate, period.expiryDate, today,
-        );
+        const linkedIds = new Set([period.financialRecordId,
+          ...(Array.isArray(period.financialRecordIds) ? period.financialRecordIds : [])].filter(Boolean));
+        const paid = isIsoDate(period.startDate) && isIsoDate(period.expiryDate) &&
+          period.startDate <= period.expiryDate &&
+          financeSnap.docs.some((doc) => {
+            const record = doc.data() || {};
+            return (record.status || 'active') === 'active' && Number(record.amount) > 0 &&
+              record.type === period.membershipType &&
+              financialRecordMembershipYear(record) === membershipYear &&
+              (!linkedIds.size || linkedIds.has(doc.id)) &&
+              normaliseExpiryDate(record.membershipExpiry || record.expireDate) >= period.expiryDate;
+          });
+        const restoredStatus = paid ?
+          membershipPeriodStatus(period.startDate, period.expiryDate, today) : 'cancelled';
         const before = {
           status: period.status,
           membershipPlan: period.membershipPlan || '',
         };
         const after = {
           status: restoredStatus,
+          restoredWithoutPayment: !paid,
           membershipPlan: period.membershipPlan || '',
         };
         transaction.update(periodSnap.ref, {
           status: restoredStatus,
+          restoredWithoutPayment: !paid,
           restoredAt: now,
           restoredByUid: actorUid,
           restoredByName: actorName,
@@ -5263,6 +5309,23 @@ async function mutateMembershipYearStatus(request, action) {
       }
       affectedCount += 1;
     });
+    if (!legacyAccount && action === 'restore' &&
+        (target.status === 'deleted' || target.legacyResignationPreserved === true) &&
+        deletedYear === membershipYear) {
+      const saved = restoredLegacySnap.exists ? restoredLegacySnap.data() : {};
+      if (!saved || saved.legacyDeletedDate !== deletedDate.toISOString()) {
+        transaction.set(restoredLegacyRef, {
+          memberUid, membershipYear, status: 'legacy_resignation_restored',
+          legacyDeletedDate: deletedDate.toISOString(), restoredAt: now,
+          restoredByUid: actorUid, reason,
+        });
+        transaction.set(bookingDb.collection('membershipPeriodAuditLogs').doc(operationId),
+          membershipPeriodAuditData(operationId, 'legacy_resignation_restored', '',
+            {memberUid, membershipYear}, actorUid, actorName,
+            {status: 'deleted'}, {status: 'legacy_resignation_restored'}, reason));
+        if (!affectedCount) affectedCount = 1;
+      }
+    }
     if (!affectedCount) {
       throw new HttpsError(
         'failed-precondition',
@@ -5387,6 +5450,8 @@ exports.createMembershipRenewal = onCall(
         throw new HttpsError('already-exists', '此會員該年度／帳期已有繳費資格');
       }
       const existingPeriod = periodSnap.exists ? periodSnap.data() || {} : null;
+      const renewingAfterUnpaidRestore = existingPeriod &&
+        existingPeriod.status === 'cancelled' && existingPeriod.restoredWithoutPayment === true;
       const upgradingToAnnual = existingPeriod &&
         existingPeriod.membershipType === 'monthly' &&
         spec.membershipType === 'annual';
@@ -5394,11 +5459,11 @@ exports.createMembershipRenewal = onCall(
       if (existingPeriod) {
         if (existingPeriod.memberUid !== memberUid ||
             Number(existingPeriod.membershipYear) !== spec.membershipYear ||
-            (!upgradingToAnnual && existingPeriod.membershipType !== spec.membershipType) ||
-            ['revoked', 'cancelled', 'resigned'].includes(existingPeriod.status || '')) {
+            (!upgradingToAnnual && !renewingAfterUnpaidRestore && existingPeriod.membershipType !== spec.membershipType) ||
+            (!renewingAfterUnpaidRestore && ['revoked', 'cancelled', 'resigned'].includes(existingPeriod.status || ''))) {
           throw new HttpsError('failed-precondition', '同年度會員資格存在衝突，請人工確認');
         }
-        if (spec.membershipType === 'annual' && !upgradingToAnnual) {
+        if (spec.membershipType === 'annual' && !upgradingToAnnual && !renewingAfterUnpaidRestore) {
           throw new HttpsError('already-exists', '此會員該年度已有年費資格');
         }
       }
@@ -5442,9 +5507,10 @@ exports.createMembershipRenewal = onCall(
         updatedAt: null,
         status: 'active',
       };
-      const combinedStartDate = existingPeriod && !upgradingToAnnual && existingPeriod.startDate <
+      const reusePeriodDates = existingPeriod && !upgradingToAnnual && !renewingAfterUnpaidRestore;
+      const combinedStartDate = reusePeriodDates && existingPeriod.startDate <
         spec.membershipStartDate ? existingPeriod.startDate : spec.membershipStartDate;
-      const combinedExpiryDate = existingPeriod && !upgradingToAnnual && existingPeriod.expiryDate >
+      const combinedExpiryDate = reusePeriodDates && existingPeriod.expiryDate >
         spec.membershipExpiry ? existingPeriod.expiryDate : spec.membershipExpiry;
       const period = {
         memberUid,
@@ -5458,10 +5524,11 @@ exports.createMembershipRenewal = onCall(
         status: membershipPeriodStatus(
           combinedStartDate, combinedExpiryDate, today,
         ),
-        financialRecordId: !upgradingToAnnual && existingPeriod && existingPeriod.financialRecordId ||
+        ...(renewingAfterUnpaidRestore ? {restoredWithoutPayment: false} : {}),
+        financialRecordId: reusePeriodDates && existingPeriod.financialRecordId ||
           financeRef.id,
         financialRecordIds: admin.firestore.FieldValue.arrayUnion(
-          ...(upgradingToAnnual && existingPeriod.financialRecordId ?
+          ...((upgradingToAnnual || renewingAfterUnpaidRestore) && existingPeriod.financialRecordId ?
             [existingPeriod.financialRecordId, financeRef.id] : [financeRef.id]),
         ),
         renewalOperationId: operationId,

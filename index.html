@@ -3169,6 +3169,7 @@ var _wkRenderedHourPx = 44;  /* last HOUR_PX used in renderWeekGrid — for nowL
 /* Firebase state — null = use mock data fallback */
 let currentUser = null;
 let usersCache = {};          // uid → user doc
+let _resignationMembersCache = {}; // 管理員原始名冊，離會管理只按 memberId 去重。
 let courtBookingsFirestore = null;  // null = not yet loaded; [] = loaded but empty
 let weekBookingsCache = [];         // all confirmed bookings for current week view
 let monthBookingsCache = [];        // all confirmed bookings for current month view
@@ -4862,8 +4863,10 @@ function _memberManagementPeriodState(m,nowDate){
   var next=_memberYearPeriods(uid,year+1).filter(function(period){
     return ['revoked','cancelled','resigned'].indexOf(period.status)<0;
   }).sort(function(a,b){return String(b.expiryDate||'').localeCompare(String(a.expiryDate||''));});
-  var resigned=_memberYearPeriods(uid,year).some(function(period){return period.status==='resigned';});
-  return {year:year,dateKey:dateKey,effective:_effectiveAnnualPeriod(current,dateKey)||effective[0]||null,current:current,next:next[0]||null,resigned:resigned};
+  var yearPeriods=_memberYearPeriods(uid,year);
+  var resigned=yearPeriods.some(function(period){return period.status==='resigned';});
+  var noLegacyFallback=_hasResignedBookingYear(yearPeriods,dateKey);
+  return {year:year,dateKey:dateKey,effective:_effectiveAnnualPeriod(current,dateKey)||effective[0]||null,current:current,next:next[0]||null,resigned:resigned,noLegacyFallback:noLegacyFallback};
 }
 function _financeRecordMembershipYear(r){
   var direct=Number(r.membershipYear);
@@ -4899,7 +4902,7 @@ function _calcMemberFeeStatus(m,nowDate){
   if(periodState.resigned&&!periodState.current.length){
     return {typeLabel:'',status:'resigned',statusLabel:'年度離會',diff:null,expStr:''};
   }
-  if(periodState.current.length||periodState.year>=2027||periodState.resigned){
+  if(periodState.current.length||periodState.year>=2027||periodState.noLegacyFallback){
     return {typeLabel:'',status:'none',statusLabel:periodState.year+' 年度待續會'+renewalLabel,diff:null,expStr:''};
   }
   // 2026 尚未補建 period 的相容層；只採用歸屬當年度且有效的舊財務紀錄。
@@ -5615,22 +5618,27 @@ function _renderMembersTab(el){
       });
       html+='</div></details>';
     }
-    var resignedRows=annualRows.filter(function(row){return row.status==='resigned';});
+    var resignationMembers=Object.assign({},usersCache,_resignationMembersCache);
+    var resignedRows=_annualResignationRows(_annualRosterYear,resignationMembers,membershipPeriodsCache,membershipYearDecisionsCache);
     if(resignedRows.length){
       html+='<details style="margin-bottom:10px;border:1px solid var(--color-border-soft);border-radius:8px">'
         +'<summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--color-text-muted);padding:9px 12px">'+_annualRosterYear+' 年度已離會（'+resignedRows.length+'）</summary>'
         +'<div style="padding:4px 12px 10px">';
       resignedRows.forEach(function(row){
-        html+='<div style="padding:5px 0;font-size:13px;color:var(--color-text-muted)">'+_esc(row.memberName||row.memberUid)+'</div>';
+        html+='<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 0;font-size:13px;color:var(--color-text-muted)">'
+          +_esc(row.memberName||row.memberUid)
+          +(resignationMembers[row.memberUid]&&_canManageMembershipYear(row.memberUid,resignationMembers[row.memberUid])?
+            '<button class="finActionBtn" onclick="restoreMember(\''+row.memberUid+'\','+row.periodYear+','+Number(_annualRosterYear)+')">恢復會員</button>':'')
+          +'</div>';
       });
       html+='</div></details>';
     }
     // 舊制帳號離會保留原區塊與操作。
-    var deleted=Object.values(usersCache).filter(function(m){return m.status==='deleted';});
+    var deleted=Object.values(resignationMembers).filter(function(m){return m.status==='deleted';});
     if(deleted.length){
       deleted.sort(function(a,b){ return (a.displayName||'').localeCompare(b.displayName||'','zh-Hant'); });
       html+='<details style="margin-bottom:10px;border:1px solid var(--color-border-soft);border-radius:8px">';
-      html+='<summary style="cursor:pointer;font-size:12px;font-weight:600;letter-spacing:0.06em;color:var(--color-text-muted);padding:9px 12px;user-select:none;list-style:none">已離會（'+deleted.length+'）</summary>';
+      html+='<summary style="cursor:pointer;font-size:12px;font-weight:600;letter-spacing:0.06em;color:var(--color-text-muted);padding:9px 12px;user-select:none;list-style:none">已離會會員庫（'+deleted.length+'）</summary>';
       html+='<div style="padding:4px 12px 10px">';
       deleted.forEach(function(m){
         var dUid=m.userId||m.uid||'';
@@ -5639,6 +5647,7 @@ function _renderMembersTab(el){
         html+='<div style="display:flex;align-items:center;justify-content:space-between;padding:5px 0;gap:6px">'+
           '<span style="font-size:13px;color:var(--color-text-muted);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+_esc(m.realName||m.displayName||'未知')+'</span>'+
           '<div style="display:flex;gap:6px;flex-shrink:0">'+
+            (_canManageMembershipYear(dUid,m)?'<button class="finActionBtn" onclick="restoreMember(\''+dUid+'\',null,null,true)">恢復會員</button>':'')+
             (canPermDel?'<button style="font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid rgba(231,76,60,0.45);background:transparent;color:#c0392b;cursor:pointer" onclick="permanentDeleteMember(\''+dUid+'\')">永久刪除</button>':'')+
           '</div>'+
         '</div>';
@@ -6832,7 +6841,7 @@ function _membershipDateKey(nowDate){
 }
 function _hasResignedBookingYear(periods,dateKey){
   return (periods||[]).some(function(period){
-    return period.status==='resigned'
+    return (period.status==='resigned'||period.status==='cancelled'&&period.restoredWithoutPayment===true)
       && Number(period.membershipYear||String(period.startDate||'').slice(0,4))===Number(dateKey.slice(0,4));
   });
 }
@@ -7012,22 +7021,66 @@ function unblockMember(userId){
 }
 
 /* ── Restore Member (恢復年度資格) ── */
-function restoreMember(userId,membershipYear){
+function _resignationTaipeiDate(value){
+  var date=value&&value.toDate?value.toDate():new Date(value||NaN);
+  return isNaN(date.getTime())?'':date.toISOString();
+}
+function _resignationTaipeiYear(value){
+  var iso=_resignationTaipeiDate(value);
+  return iso?Number(new Intl.DateTimeFormat('en',{timeZone:'Asia/Taipei',year:'numeric'}).format(new Date(iso))):0;
+}
+function _annualResignationRows(year,members,periods,decisions){
+  year=Number(year);
+  var rows=new Map();
+  (periods||[]).forEach(function(p){
+    var periodYear=Number(p.membershipYear);
+    if(p.status!=='resigned'||!p.memberUid||!Number.isInteger(periodYear)||
+      (_resignationTaipeiYear(p.resignedAt)||periodYear)!==year)return;
+    if(rows.has(p.memberUid)&&periodYear!==year)return;
+    var member=members[p.memberUid]||{};
+    rows.set(p.memberUid,{memberUid:p.memberUid,memberName:member.realName||member.displayName||p.memberName,periodYear:periodYear});
+  });
+  Object.keys(members).forEach(function(uid){
+    var member=members[uid];
+    if(rows.has(uid)||(member.status!=='deleted'&&member.legacyResignationPreserved!==true)
+      ||_resignationTaipeiYear(member.deletedAt)!==year)return;
+    var restored=(decisions||[]).some(function(d){
+      return d.memberUid===uid&&Number(d.membershipYear)===year
+        &&d.status==='legacy_resignation_restored'&&d.legacyDeletedDate===_resignationTaipeiDate(member.deletedAt);
+    });
+    if(!restored)rows.set(uid,{memberUid:uid,memberName:member.realName||member.displayName,periodYear:year});
+  });
+  return Array.from(rows.values()).sort(function(a,b){
+    return String(a.memberName||a.memberUid).localeCompare(String(b.memberName||b.memberUid),'zh-Hant');
+  });
+}
+function restoreMember(userId,membershipYear,resignationYear,legacyAccount){
   if(!db){showToast('無法連線，請稍後再試');return;}
   if(!isAdminLike()){showToast('無權限執行此操作');return;}
-  var target=usersCache[userId];
+  var members=Object.assign({},usersCache,_resignationMembersCache);
+  var target=members[userId];
   if(!target){showToast('找不到此會員');return;}
-  var year=Number(membershipYear)||_membershipUiYear();
-  if(!_isMemberYearResigned(userId,year)){showToast('僅可恢復已離會的年度資格');return;}
-  if(!confirm('確定恢復「'+(_mName(target)||userId)+'」的 '+year+' 年度資格？'))return;
+  var year=Number(membershipYear)||(legacyAccount?_resignationTaipeiYear(target.deletedAt):0)||_membershipUiYear();
+  if(!_canManageMembershipYear(userId,target)){showToast('無權限操作此會員');return;}
+  var listed=_annualResignationRows(resignationYear||year,members,membershipPeriodsCache,membershipYearDecisionsCache)
+    .some(function(row){return row.memberUid===userId&&row.periodYear===year;});
+  if(legacyAccount?target.status!=='deleted':!listed&&!_isMemberYearResigned(userId,year)){
+    showToast('僅可恢復已離會的會員或指定年度紀錄');return;
+  }
+  var name=_mName(target)||userId;
+  var detail=resignationYear&&resignationYear!==year?'（'+resignationYear+' 年登記離會）':'';
+  if(!confirm(legacyAccount
+      ?'確定恢復「'+name+'」的舊制離會帳號'+(_resignationTaipeiYear(target.deletedAt)?'（'+year+' 年離會）':'（離會年份未記錄）')+'？\n不會恢復任何年度會籍。'
+      :'確定恢復「'+name+'」的 '+year+' 年度會籍管理狀態'+detail+'？\n未繳費不會取得預約資格，其他年度及帳號狀態不變。'))return;
   var reason=prompt('請填寫恢復原因：','');
   if(reason===null)return;reason=reason.trim();
   if(!reason){showToast('恢復原因必填');return;}
   _callBookingFunction('restoreMembershipYear',{
     memberUid:userId,membershipYear:year,reason:reason,confirmRestore:true,
+    legacyAccount:!!legacyAccount,
     requestId:_newRenewalIdempotencyKey()
   }).then(function(){
-      showToast('已恢復 '+year+' 年度資格');
+      showToast(legacyAccount?'已恢復帳號，年度會籍不變':'已恢復 '+year+' 年度管理狀態');
     })
     .catch(function(e){console.error('restoreMember error:',e);showToast('操作失敗，請稍後再試');});
 }
@@ -7036,7 +7089,7 @@ function restoreMember(userId,membershipYear){
 function permanentDeleteMember(userId){
   if(!db){ showToast('無法連線，請稍後再試'); return; }
   if(_currentRole() !== 'owner'){ showToast('僅 Owner 可永久刪除會員'); return; }
-  var target = usersCache[userId];
+  var target = _resignationMembersCache[userId]||usersCache[userId];
   if(!target){ showToast('找不到此會員'); return; }
   if((target.status||'') !== 'deleted'){ showToast('僅可永久刪除已離會的會員'); return; }
   var myUid = currentUser ? (currentUser.uid||currentUser.userId||currentUser.id||'') : '';
@@ -7047,6 +7100,7 @@ function permanentDeleteMember(userId){
   db.collection('members').doc(userId).delete()
     .then(function(){
       delete usersCache[userId];
+      delete _resignationMembersCache[userId];
       showToast('「'+name+'」已永久刪除');
       renderManage();
     })
@@ -12121,6 +12175,7 @@ function loadUsersCache(){
     });
 
     // Deduplicate: same displayName → prefer current user's uid
+    _resignationMembersCache=isAdminLike()?fresh:{};
     var myUid = currentUser ? (currentUser.uid || currentUser.userId || '') : '';
     var nameToWinner = {};
     Object.keys(fresh).forEach(function(uid){

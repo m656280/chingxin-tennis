@@ -74,6 +74,10 @@ async function seed() {
     accountingDate: '2027-01-01', date: '2026-12-01', amount: 1000,
     status: 'active',
   });
+  batch.set(db.collection('financialRecords').doc('memberPaid2026'), {
+    memberId: 'memberA', type: 'annual', membershipYear: 2026,
+    membershipExpiry: '2026/12/31', status: 'active', amount: 1000,
+  });
   await batch.commit();
 }
 

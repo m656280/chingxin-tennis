@@ -34,6 +34,10 @@ vm.runInContext([
   extractFunction('_effectiveFinanceMembershipExpiry'),
   extractFunction('_membershipUiYear'),
   extractFunction('_memberYearPeriods'),
+  extractFunction('_hasResignedBookingYear'),
+  extractFunction('_resignationTaipeiDate'),
+  extractFunction('_resignationTaipeiYear'),
+  extractFunction('_annualResignationRows'),
   extractFunction('_effectiveAnnualPeriod'),
   extractFunction('_memberManagementPeriodState'),
   extractFunction('_financeRecordMembershipYear'),
@@ -47,6 +51,35 @@ vm.runInContext([
 ].join('\n'), context);
 
 const member = {userId:'memberA', status:'approved', role:'member'};
+const resignationMembers = {
+  both:{status:'deleted', deletedAt:'2026-07-01T00:00:00.000Z'},
+  noPayment:{status:'deleted', deletedAt:'2026-08-08T14:29:20.388Z'},
+  next:{status:'deleted', deletedAt:'2026-12-31T16:00:00.000Z'},
+  unknown:{status:'deleted'},
+};
+const resignationPeriods = [
+  {memberUid:'both',membershipYear:2026,status:'resigned'},
+  {memberUid:'both',membershipYear:2026,status:'resigned'},
+  {memberUid:'next',membershipYear:2027,status:'resigned'},
+];
+assert.deepStrictEqual(Array.from(context._annualResignationRows(
+  2026,resignationMembers,resignationPeriods,[],
+),r=>r.memberUid),['both','noPayment']);
+assert.deepStrictEqual(Array.from(context._annualResignationRows(
+  2027,resignationMembers,resignationPeriods,[],
+),r=>r.memberUid),['next']);
+assert.deepStrictEqual(Array.from(context._annualResignationRows(
+  2026,resignationMembers,resignationPeriods,[{memberUid:'noPayment',
+    membershipYear:2026,status:'legacy_resignation_restored',
+    legacyDeletedDate:resignationMembers.noPayment.deletedAt}],
+),r=>r.memberUid),['both']);
+const legacy2026 = Object.fromEntries(Array.from({length:24}, (_,i) => [
+  'member'+i, {status:'deleted', displayName:'同名測試', deletedAt:'2026-08-08T14:29:20.388Z'},
+]));
+const indexed2026 = Object.keys(legacy2026).slice(0,19).map(memberUid =>
+  ({memberUid, membershipYear:2026, status:'resigned'}));
+assert.strictEqual(context._annualResignationRows(2026,legacy2026,indexed2026,[]).length,24);
+assert.strictEqual(context._annualResignationRows(2027,legacy2026,indexed2026,[]).length,0);
 context.membershipPeriodsCache = [
   {memberUid:'memberA', membershipYear:2026, membershipPlan:'annual_standard',
     startDate:'2026-01-01', expiryDate:'2026-12-31', status:'active'},
