@@ -27,6 +27,8 @@ vm.runInContext([
   extractFunction(frontend, '_annualRosterYears'),
   extractFunction(frontend, '_memberExistedByYear'),
   extractFunction(frontend, '_annualRosterStatus'),
+  extractFunction(frontend, '_effectiveAnnualPeriod'),
+  extractFunction(frontend, '_membershipDateKey'),
   extractFunction(frontend, '_annualRosterPaymentRecords'),
   extractFunction(frontend, '_buildAnnualRosterRows'),
   extractFunction(frontend, '_currentMemberStats'),
@@ -150,6 +152,20 @@ assert.strictEqual(stats2027.total, 2);
 assert.strictEqual(stats2027.annual, 2);
 assert.strictEqual(stats2027.monthly, 0);
 assert.strictEqual(stats2027.senior, 1);
+const convertedMember = {converted:{status:'approved', membershipType:'monthly'}};
+const convertedPeriods = [
+  {memberUid:'converted', membershipYear:2026, membershipType:'monthly',
+    membershipPlan:'monthly', startDate:'2026-01-01', expiryDate:'2026-12-31', status:'active'},
+  {memberUid:'converted', membershipYear:2026, membershipType:'annual',
+    membershipPlan:'annual_standard', startDate:'2026-07-01', expiryDate:'2026-11-30', status:'active'},
+];
+const convertedRows = context._buildAnnualRosterRows(
+  2026, convertedPeriods, convertedMember, '2026-11-15',
+);
+assert.strictEqual(convertedRows[0].membershipType, 'annual');
+assert.strictEqual(convertedRows[0].expiryDate, '2026-11-30');
+assert.strictEqual(context._currentMemberStats(convertedMember, convertedRows).annual, 1);
+assert.strictEqual(context._currentMemberStats(convertedMember, convertedRows).monthly, 0);
 
 context.financeRecords = context.financeRecords.filter((record) => record.memberId !== 'renewalA');
 const periodsWithoutRenewal2027 = periods.filter((period) => !(
@@ -176,8 +192,33 @@ const rows2028AfterDecision = context._buildAnnualRosterRows(
 );
 assert.strictEqual(
   rows2028AfterDecision.find((row) => row.memberUid === 'renewalA').status,
-  'pending',
+  'missing',
 );
+const previousYear = [
+  ['standard', 'annual', 'annual_standard', 'active'],
+  ['senior', 'annual', 'annual_senior', 'expired'],
+  ['monthly', 'monthly', 'monthly', 'active'],
+  ['resigned', 'annual', 'annual_standard', 'resigned'],
+  ['declined', 'annual', 'annual_standard', 'active'],
+  ['deleted', 'annual', 'annual_standard', 'expired'],
+  ['paid', 'annual', 'annual_standard', 'active'],
+  ['invalid', 'annual', 'annual_standard', 'active'],
+  ['older', 'annual', 'annual_standard', 'expired'],
+].map(([memberUid, membershipType, membershipPlan, status]) => {
+  const membershipYear = memberUid === 'older' ? 2027 : 2028;
+  return {memberUid, membershipType, membershipPlan, status, membershipYear,
+    startDate: membershipYear+'-01-01',
+    expiryDate: membershipYear+(memberUid === 'invalid' ? '-11-30' : '-12-31')};
+});
+const renewalMembers = Object.fromEntries(previousYear.map(({memberUid}) =>
+  [memberUid, {status:memberUid === 'deleted' ? 'deleted' : 'approved'}]));
+context.financeRecords.push({memberId:'paid', type:'annual', membershipYear:2029, status:'active'});
+const pending2029 = context._buildAnnualRosterRows(
+  2029, previousYear, renewalMembers, '2029-01-01',
+  [{memberUid:'declined', membershipYear:2028, status:'not_joining'}],
+).filter((row) => row.status === 'pending').map((row) => row.memberUid);
+assert.deepStrictEqual(Array.from(pending2029).sort(), ['senior', 'standard']);
+context.financeRecords.pop();
 
 const rows2027Active = context._buildAnnualRosterRows(2027, periods, members, '2027-01-01');
 assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'annualA').status, 'qualified');

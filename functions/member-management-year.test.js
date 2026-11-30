@@ -24,6 +24,9 @@ const context = {
   membershipPeriodsLoaded: true,
   financeRecords: [],
   usersCache: {},
+  currentUser: {uid:'adminA'},
+  isAdminLike: () => true,
+  _currentRole: () => 'admin',
   _esc: (value) => String(value || ''),
 };
 vm.createContext(context);
@@ -31,6 +34,7 @@ vm.runInContext([
   extractFunction('_effectiveFinanceMembershipExpiry'),
   extractFunction('_membershipUiYear'),
   extractFunction('_memberYearPeriods'),
+  extractFunction('_effectiveAnnualPeriod'),
   extractFunction('_memberManagementPeriodState'),
   extractFunction('_financeRecordMembershipYear'),
   extractFunction('_calcMemberFeeStatus'),
@@ -38,6 +42,7 @@ vm.runInContext([
   extractFunction('_financeYearFeeStatus'),
   extractFunction('_monthlyExpiryReminderItems'),
   extractFunction('_monthlyExpiryReminderHtml'),
+  extractFunction('_canManageMembershipYear'),
   extractFunction('_memberManagementPlan'),
 ].join('\n'), context);
 
@@ -129,6 +134,7 @@ const overdueHtml = context._monthlyExpiryReminderHtml(
 assert(overdueHtml.includes('2026 月費到期提醒（1）'));
 assert(overdueHtml.includes('已到期 6 天'));
 assert(overdueHtml.includes('openFinanceFormForMember'));
+assert(overdueHtml.includes("removeMember('monthlyMember',2026)"));
 assert(!overdueHtml.includes('已離會會員'));
 
 assert.strictEqual(context._monthlyExpiryReminderItems(
@@ -137,6 +143,13 @@ assert.strictEqual(context._monthlyExpiryReminderItems(
   2027, [monthlyMember], '2027-02-20').length, 1);
 assert.strictEqual(context._monthlyExpiryReminderItems(
   2028, [monthlyMember], '2028-03-20').length, 1);
+assert(context._monthlyExpiryReminderHtml(2028, [monthlyMember], '2028-03-20')
+  .includes("removeMember('monthlyMember',2028)"));
+assert(!context._monthlyExpiryReminderHtml(2028,
+  [{...monthlyMember, role:'admin'}], '2028-03-20').includes('removeMember'));
+context.membershipPeriodsCache[2] = {...context.membershipPeriodsCache[2], status:'resigned'};
+assert.strictEqual(context._monthlyExpiryReminderItems(
+  2028, [monthlyMember], '2028-04-01').length, 0);
 
 context.membershipPeriodsCache[0] = Object.assign({}, context.membershipPeriodsCache[0], {
   expiryDate:'2026-12-31', status:'active',
@@ -144,5 +157,40 @@ context.membershipPeriodsCache[0] = Object.assign({}, context.membershipPeriodsC
 assert.strictEqual(context._monthlyExpiryReminderItems(
   2026, [monthlyMember], '2026-11-30').length, 0);
 assert(frontend.includes('_monthlyExpiryReminderHtml(_annualRosterYear,Object.values(usersCache))'));
+
+for (const [year, plan] of [[2026,'annual_standard'],[2028,'annual_senior']]) {
+  const monthly = {memberUid:'monthlyMember', membershipYear:year,
+    membershipType:'monthly', membershipPlan:'monthly', status:'active',
+    startDate:year+'-01-01', expiryDate:year+'-06-30'};
+  const annual = {...monthly, membershipType:'annual', membershipPlan:plan,
+    startDate:year+'-06-15', expiryDate:year+'-06-25'};
+  const next = {...annual, status:'scheduled', membershipYear:year+1,
+    startDate:(year+1)+'-01-01', expiryDate:(year+1)+'-12-31'};
+  context.membershipPeriodsCache = [monthly, next];
+  assert.strictEqual(context._monthlyExpiryReminderItems(year,[monthlyMember],year+'-06-20').length,1);
+  context.membershipPeriodsCache.push(annual);
+  assert.strictEqual(context._monthlyExpiryReminderItems(year,[monthlyMember],year+'-06-20').length,0);
+  assert.strictEqual(context._financeYearFeeStatus(monthlyMember,year,year+'-06-20').typeLabel,'年費會員');
+  assert.strictEqual(context._calcMemberFeeStatus(monthlyMember,year+'-06-20').typeLabel,'年費會員');
+  assert.strictEqual(context._memberManagementPlan(monthlyMember,year+'-06-20'),plan);
+}
+
+// Dates from the verified repair and control; the old payments do not drive reminders.
+const afterRepair = {userId:'repairFixture', status:'approved', membershipType:'annual'};
+const normalControl = {userId:'controlFixture', status:'approved', membershipType:'annual'};
+context.membershipPeriodsCache = [
+  {memberUid:afterRepair.userId, membershipYear:2026, membershipType:'annual',
+    membershipPlan:'annual_standard', startDate:'2026-05-08', expiryDate:'2026-12-31', status:'active'},
+  {memberUid:normalControl.userId, membershipYear:2026, membershipType:'annual',
+    membershipPlan:'annual_standard', startDate:'2026-01-01', expiryDate:'2026-12-31', status:'active'},
+];
+assert.strictEqual(context._monthlyExpiryReminderItems(
+  2026, [afterRepair, normalControl], '2026-11-30',
+).length, 0);
+for (const member of [afterRepair, normalControl]) {
+  const fee = context._financeYearFeeStatus(member, 2026, '2026-11-30');
+  assert.strictEqual(fee.typeLabel, '年費會員');
+  assert.strictEqual(fee.expStr, '2026-12-31');
+}
 
 console.log('member management year tests passed');

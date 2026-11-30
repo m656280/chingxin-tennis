@@ -93,9 +93,10 @@ const frontContext = {
   adminLike: false,
 };
 vm.createContext(frontContext);
-vm.runInContext(extractFunctionFrom(
-  frontend, '_teachingStudentEligibilityMessage',
-), frontContext);
+vm.runInContext([
+  extractFunctionFrom(frontend, '_hasResignedBookingYear'),
+  extractFunctionFrom(frontend, '_teachingStudentEligibilityMessage'),
+].join('\n'), frontContext);
 assert.strictEqual(frontContext._teachingStudentEligibilityMessage(
   ['STUDENT'], '2027-01-01'), '');
 frontContext.membershipPeriodsCache = [];
@@ -118,11 +119,27 @@ vm.createContext(accessContext);
 vm.runInContext([
   extractFunctionFrom(frontend, '_membershipUiYear'),
   extractFunctionFrom(frontend, '_membershipDateKey'),
+  extractFunctionFrom(frontend, '_hasResignedBookingYear'),
   extractFunctionFrom(frontend, '_frontendMembershipAccess'),
 ].join('\n'), accessContext);
 const frontendMember = {
   role: 'member', status: 'approved', membershipExpiry: '2026-12-31',
 };
+const annual2026 = {membershipYear:2026, membershipType:'annual',
+  startDate:'2026-10-01', expiryDate:'2026-12-31', status:'active'};
+const historicalMonthly = {membershipYear:2026, membershipType:'monthly',
+  startDate:'2026-01-01', expiryDate:'2026-01-31', status:'expired'};
+const resigned2026 = {...annual2026, status:'resigned'};
+for (const [date, periods, allowed] of [
+  ['2026-12-01', [resigned2026, period2027], false],
+  ['2027-01-01', [resigned2026, period2027], true],
+  ['2026-12-01', [{...period2027, status:'resigned'}], true],
+  ['2026-12-01', [historicalMonthly, annual2026, period2027], true],
+  ['2027-01-01', [annual2026], false],
+]) {
+  assert.strictEqual(context.evaluateMembershipAccess(frontendMember, date, periods).allowed, allowed);
+  assert.strictEqual(accessContext._frontendMembershipAccess(frontendMember, periods, date, true).allowed, allowed);
+}
 assert.strictEqual(accessContext._frontendMembershipAccess(
   frontendMember, [], '2026-12-31', true).allowed, true);
 assert.strictEqual(accessContext._frontendMembershipAccess(

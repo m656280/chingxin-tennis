@@ -235,6 +235,7 @@ assert(source.includes('markMembershipYearNotJoining'));
 assert(source.includes('revokeMembershipYearNotJoining'));
 assert(source.includes('renewalOperationId: operationId'));
 assert(source.includes('financialRecordIds: admin.firestore.FieldValue.arrayUnion'));
+assert(source.includes("'membership_upgraded_to_annual'"));
 assert(source.includes("exports.rollbackMembershipPeriodBackfill = onCall"));
 assert(source.includes("'annual_unclassified'"));
 assert(source.includes("historicalSnapshotSource: 'members'"));

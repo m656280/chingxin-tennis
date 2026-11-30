@@ -507,7 +507,15 @@ function evaluateMembershipAccess(member, date, periods, options) {
       /^\d{4}-\d{2}-\d{2}$/.test(period.startDate || '') &&
       /^\d{4}-\d{2}-\d{2}$/.test(period.expiryDate || '') &&
       period.startDate <= date && date <= period.expiryDate;
-  }).sort((a, b) => String(b.expiryDate).localeCompare(String(a.expiryDate)));
+  }).sort((a, b) => {
+    const year = Number(date.slice(0, 4));
+    const annual = (period) => Number(period.membershipYear) === year &&
+      (period.membershipType === 'annual' || (!period.membershipType &&
+        ['annual_standard', 'annual_senior', 'annual_unclassified']
+          .includes(period.membershipPlan)));
+    return Number(annual(b)) - Number(annual(a)) ||
+      String(b.expiryDate).localeCompare(String(a.expiryDate));
+  });
   if (validPeriods.length) {
     return {
       allowed: true, reason: '', source: 'membership_period',
@@ -517,6 +525,11 @@ function evaluateMembershipAccess(member, date, periods, options) {
   // Compatibility is deliberately limited to 2026. A members cache value
   // extending into 2027 must never grant 2027+ access without a period.
   if (date <= LEGACY_MEMBERSHIP_FALLBACK_END) {
+    if ((periods || []).some((period) => period.status === 'resigned' &&
+        Number(period.membershipYear || String(period.startDate || '').slice(0, 4)) ===
+          Number(date.slice(0, 4)))) {
+      return {allowed: false, reason: 'year_resigned', source: ''};
+    }
     const expiry = normaliseExpiryDate(
       member.membershipExpiry || member.expireDate || '',
     );
@@ -5188,7 +5201,10 @@ async function mutateMembershipYearStatus(request, action) {
       const period = periodSnap.data() || {};
       if (action === 'resign') {
         if (period.status === 'resigned') return;
-        if (!['active', 'scheduled'].includes(period.status || '')) return;
+        const expiredMonthly = period.status === 'expired' &&
+          (period.membershipType === 'monthly' || period.membershipPlan === 'monthly');
+        if (!['active', 'scheduled'].includes(period.status || '') &&
+            !expiredMonthly) return;
         const before = {
           status: period.status || '',
           membershipPlan: period.membershipPlan || '',
@@ -5360,7 +5376,7 @@ exports.createMembershipRenewal = onCall(
         if ((record.status || 'active') === 'void') return false;
         if (record.type !== spec.membershipType) return false;
         if (spec.membershipType === 'annual') {
-          return Number(record.membershipYear) === spec.membershipYear;
+          return financialRecordMembershipYear(record) === spec.membershipYear;
         }
         return Number(record.billingYear) ===
             Number(spec.accountingDate.slice(0, 4)) &&
@@ -5371,15 +5387,28 @@ exports.createMembershipRenewal = onCall(
         throw new HttpsError('already-exists', '此會員該年度／帳期已有繳費資格');
       }
       const existingPeriod = periodSnap.exists ? periodSnap.data() || {} : null;
+      const upgradingToAnnual = existingPeriod &&
+        existingPeriod.membershipType === 'monthly' &&
+        spec.membershipType === 'annual';
+      const today = taipeiDateString();
       if (existingPeriod) {
         if (existingPeriod.memberUid !== memberUid ||
             Number(existingPeriod.membershipYear) !== spec.membershipYear ||
-            existingPeriod.membershipType !== spec.membershipType ||
+            (!upgradingToAnnual && existingPeriod.membershipType !== spec.membershipType) ||
             ['revoked', 'cancelled', 'resigned'].includes(existingPeriod.status || '')) {
           throw new HttpsError('failed-precondition', '同年度會員資格存在衝突，請人工確認');
         }
-        if (spec.membershipType === 'annual') {
+        if (spec.membershipType === 'annual' && !upgradingToAnnual) {
           throw new HttpsError('already-exists', '此會員該年度已有年費資格');
+        }
+      }
+      if (upgradingToAnnual) {
+        if (spec.paymentDate > today || spec.paymentDate > spec.membershipExpiry) {
+          throw new HttpsError('failed-precondition', '轉年費的收款日不可在未來或超過該年度期限');
+        }
+        // 只從已收到年費之日起轉換；跨年度預繳仍從目標年度首日生效。
+        if (spec.paymentDate > spec.membershipStartDate) {
+          spec.membershipStartDate = spec.paymentDate;
         }
       }
       const actorName = memberDisplayName(actor, actorUid);
@@ -5413,9 +5442,9 @@ exports.createMembershipRenewal = onCall(
         updatedAt: null,
         status: 'active',
       };
-      const combinedStartDate = existingPeriod && existingPeriod.startDate <
+      const combinedStartDate = existingPeriod && !upgradingToAnnual && existingPeriod.startDate <
         spec.membershipStartDate ? existingPeriod.startDate : spec.membershipStartDate;
-      const combinedExpiryDate = existingPeriod && existingPeriod.expiryDate >
+      const combinedExpiryDate = existingPeriod && !upgradingToAnnual && existingPeriod.expiryDate >
         spec.membershipExpiry ? existingPeriod.expiryDate : spec.membershipExpiry;
       const period = {
         memberUid,
@@ -5427,11 +5456,14 @@ exports.createMembershipRenewal = onCall(
         startDate: combinedStartDate,
         expiryDate: combinedExpiryDate,
         status: membershipPeriodStatus(
-          combinedStartDate, combinedExpiryDate, taipeiDateString(),
+          combinedStartDate, combinedExpiryDate, today,
         ),
-        financialRecordId: existingPeriod && existingPeriod.financialRecordId ||
+        financialRecordId: !upgradingToAnnual && existingPeriod && existingPeriod.financialRecordId ||
           financeRef.id,
-        financialRecordIds: admin.firestore.FieldValue.arrayUnion(financeRef.id),
+        financialRecordIds: admin.firestore.FieldValue.arrayUnion(
+          ...(upgradingToAnnual && existingPeriod.financialRecordId ?
+            [existingPeriod.financialRecordId, financeRef.id] : [financeRef.id]),
+        ),
         renewalOperationId: operationId,
         renewalOperationIds: admin.firestore.FieldValue.arrayUnion(operationId),
         updatedAt: now,
@@ -5451,13 +5483,19 @@ exports.createMembershipRenewal = onCall(
         bookingDb.collection('membershipPeriodAuditLogs')
           .doc(`renewal_${operationId}`),
         membershipPeriodAuditData(
-          operationId, existingPeriod ? 'membership_period_extended' :
+          operationId, upgradingToAnnual ? 'membership_upgraded_to_annual' :
+            existingPeriod ? 'membership_period_extended' :
             'membership_period_created', periodId,
           existingPeriod || {memberUid, membershipYear: spec.membershipYear},
           actorUid, actorName,
           existingPeriod ? {
             startDate: existingPeriod.startDate || '',
             expiryDate: existingPeriod.expiryDate || '',
+            ...(upgradingToAnnual ? {
+              membershipType: existingPeriod.membershipType,
+              membershipPlan: existingPeriod.membershipPlan || '',
+              status: existingPeriod.status || '',
+            } : {}),
             financialRecordIds: existingPeriod.financialRecordIds ||
               (existingPeriod.financialRecordId ?
                 [existingPeriod.financialRecordId] : []),
@@ -5465,6 +5503,11 @@ exports.createMembershipRenewal = onCall(
           {
             startDate: combinedStartDate,
             expiryDate: combinedExpiryDate,
+            ...(upgradingToAnnual ? {
+              membershipType: period.membershipType,
+              membershipPlan: period.membershipPlan,
+              status: period.status,
+            } : {}),
             addedFinancialRecordId: financeRef.id,
           },
           '會員續會繳費',
