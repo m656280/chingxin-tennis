@@ -28,6 +28,7 @@ vm.runInContext([
   extractFunction(frontend, '_memberExistedByYear'),
   extractFunction(frontend, '_annualRosterStatus'),
   extractFunction(frontend, '_effectiveAnnualPeriod'),
+  extractFunction(frontend, '_confirmedAnnualRenewal'),
   extractFunction(frontend, '_membershipDateKey'),
   extractFunction(frontend, '_annualRosterPaymentRecords'),
   extractFunction(frontend, '_buildAnnualRosterRows'),

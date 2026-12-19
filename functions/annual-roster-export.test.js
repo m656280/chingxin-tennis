@@ -98,7 +98,7 @@ const context = {
     return {data:result};
   },
 };
-vm.runInNewContext(['_memberExistedByYear','_membershipDateKey','_effectiveAnnualPeriod',
+vm.runInNewContext(['_memberExistedByYear','_membershipDateKey','_effectiveAnnualPeriod','_confirmedAnnualRenewal',
   '_annualRosterStatus','_annualRosterPaymentRecords','_buildAnnualRosterRows',
   '_annualRosterStats','_matchesRosterPlan','_annualRosterFilteredRows',
   '_fetchAnnualRosterExportData','exportMemberRosterPDF','exportMemberRosterExcel',

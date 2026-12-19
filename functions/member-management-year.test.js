@@ -39,6 +39,8 @@ vm.runInContext([
   extractFunction('_resignationTaipeiYear'),
   extractFunction('_annualResignationRows'),
   extractFunction('_effectiveAnnualPeriod'),
+  extractFunction('_confirmedAnnualRenewal'),
+  extractFunction('_adminExpiryReminderStatus'),
   extractFunction('_memberManagementPeriodState'),
   extractFunction('_financeRecordMembershipYear'),
   extractFunction('_calcMemberFeeStatus'),

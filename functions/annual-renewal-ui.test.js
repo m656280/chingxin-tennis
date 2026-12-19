@@ -24,6 +24,8 @@ const ctx = {
 vm.runInNewContext([
   ...['_profileMembershipDate','_profileMembershipDisplay','_memberExpiryReminder',
     '_memberYearPeriods','_effectiveAnnualPeriod','_hasResignedBookingYear','_membershipDateKey',
+    '_confirmedAnnualRenewal','_adminExpiryReminderStatus','_financeYearFeeStatus','_calcMemberFeeStatus',
+    '_memberManagementPeriodState','_mPic','getExpiringMembers','_monthlyExpiryReminderItems',
     '_membershipUiYear','_frontendMembershipAccess','_canManageMembershipYear','_annualRosterStatus',
     '_annualRosterPaymentRecords','_memberExistedByYear','_buildAnnualRosterRows','_annualRosterStats',
     '_annualRosterSummaryHtml','_annualClassificationItems','_saveAnnualClassification']
@@ -59,6 +61,33 @@ assert.equal(ctx._memberExpiryReminder(member,before).kind,'today');
 assert.equal(ctx._memberExpiryReminder(member,after).kind,'expired');
 ctx.membershipPeriodsCache=[old,{...next,status:'resigned'}];
 assert.equal(ctx._profileMembershipDisplay(member,'m',before).renewal,null);
+ctx.membershipPeriodsCache=[old,next];
+
+for (const year of [2026,2027,2028]) {
+  const date=year+'-12-30';
+  const current=annual(year,'annual_standard','active');
+  const prepaid=annual(year+1,'annual_standard','scheduled');
+  for(const plan of ['annual_standard','annual_senior','annual_unclassified']) {
+    ctx.membershipPeriodsCache=[current,{...prepaid,membershipPlan:plan}];
+    assert.equal(ctx.getExpiringMembers([member],null,date).length,0);
+    assert.equal(ctx.getExpiringMembers([member],year,date).length,0);
+    assert.equal(ctx.getExpiringMembers([member],year+1,date).length,0);
+    assert.equal(ctx._profileMembershipDisplay(member,'m',date).renewal,year+1);
+    assert.equal(ctx._buildAnnualRosterRows(year+1,ctx.membershipPeriodsCache,ctx.usersCache,date)[0].status,'scheduled');
+    const monthly={...current,membershipType:'monthly',membershipPlan:'monthly'};
+    ctx.membershipPeriodsCache=[monthly,{...prepaid,membershipPlan:plan}];
+    assert.equal(ctx._monthlyExpiryReminderItems(year,[member],date).length,0);
+    ctx.membershipPeriodsCache[0]={...monthly,expiryDate:year+'-12-27'};
+    const [gap]=ctx.getExpiringMembers([member],year,date);
+    assert.equal(gap.renewalYear,year+1);
+    assert.equal(gap.status,'overdue');
+    assert.match(ctx._monthlyExpiryReminderItems(year,[member],date)[0].feeStatus.statusLabel,/年度已續會/);
+  }
+  for(const invalid of [{status:'revoked'},{status:'resigned'},{status:'cancelled'},{startDate:(year+1)+'-02-01'}]){
+    ctx.membershipPeriodsCache=[current,{...prepaid,...invalid}];
+    assert.equal(ctx.getExpiringMembers([member],year,date).length,1);
+  }
+}
 ctx.membershipPeriodsCache=[old,next];
 assert.equal(ctx._profileMembershipDisplay(member,'m',after).expiry,'2027-12-31');
 assert.equal(ctx._memberExpiryReminder(member,after),null);
