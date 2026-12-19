@@ -311,10 +311,8 @@ function annualRosterExportStatus(periods, today) {
   }
   const usable = list.filter((period) =>
     !['revoked', 'cancelled', 'resigned'].includes(period.status));
-  if (usable.some((period) =>
-    (period.status === 'scheduled' && period.startDate && period.startDate <= today) ||
-    (period.status !== 'scheduled' &&
-      ['active', 'expired'].includes(period.status || 'active')))) {
+  if (usable.some((period) => period.startDate ?
+    period.startDate <= today : period.status !== 'scheduled')) {
     return 'qualified';
   }
   if (usable.some((period) => period.status === 'scheduled' ||
@@ -324,7 +322,7 @@ function annualRosterExportStatus(periods, today) {
   return 'missing';
 }
 
-function buildAnnualRosterExportRows(periodItems, memberNames, today) {
+function buildAnnualRosterExportRows(periodItems, memberNames, today, selection) {
   const grouped = new Map();
   (periodItems || []).forEach((item) => {
     const period = item.data || item || {};
@@ -334,15 +332,19 @@ function buildAnnualRosterExportRows(periodItems, memberNames, today) {
     grouped.get(memberUid).push(period);
   });
   return Array.from(grouped.entries()).map(([memberUid, periods]) => {
-    const representative = periods.slice().sort((first, second) =>
+    const sorted = periods.slice().sort((first, second) =>
       cleanString(second.expiryDate, 20)
-        .localeCompare(cleanString(first.expiryDate, 20)))[0] || {};
-    const expiryDate = periods.reduce((latest, period) => {
-      const expiry = cleanString(period.expiryDate, 20);
-      return expiry > latest ? expiry : latest;
-    }, '');
+        .localeCompare(cleanString(first.expiryDate, 20)));
+    const year = Number(sorted[0].membershipYear);
+    const date = year < Number(today.slice(0, 4)) ? year + '-12-31' : today;
+    const representative = sorted.find((p) => p.status !== 'resigned' &&
+      (p.membershipType === 'annual' || (!p.membershipType &&
+        /^annual_/.test(p.membershipPlan))) &&
+      p.startDate <= date && date <= p.expiryDate) || sorted[0];
+    const expiryDate = cleanString(representative.expiryDate, 20);
     const status = annualRosterExportStatus(periods, today);
     return {
+      ...(selection ? {selectionIndex: selection.get(memberUid)} : {}),
       memberName: cleanString(representative.memberName, 100) ||
         cleanString((memberNames || {})[memberUid], 100) || '未指定會員',
       membershipPlan: cleanString(representative.membershipPlan, 30),
@@ -350,8 +352,8 @@ function buildAnnualRosterExportRows(periodItems, memberNames, today) {
       expiryDate,
       status,
       statusLabel: ({
-        qualified: '正式會員',
-        scheduled: '已繳待生效',
+        qualified: '有效會員',
+        scheduled: '已繳費・待生效',
         resigned: '年度離會',
         missing: '尚無年度紀錄',
       })[status] || '尚無年度紀錄',
@@ -364,7 +366,7 @@ function buildAnnualRosterExportRows(periodItems, memberNames, today) {
 exports.getAnnualMemberRosterExport = onCall(
   {region: 'asia-east1'}, async (request) => {
     const identity = await getAuthenticatedMember(request);
-    if (!ADMIN_ROLES.has(identity.member.role || '')) {
+    if (!ADMIN_ROLES.has(identity.member.role || '') || !isEligibleMember(identity.member)) {
       throw new HttpsError('permission-denied', '僅 Owner／Admin 可匯出年度會員名冊');
     }
     const membershipYear = Number((request.data || {}).membershipYear);
@@ -372,16 +374,24 @@ exports.getAnnualMemberRosterExport = onCall(
         membershipYear > 2100) {
       throw new HttpsError('invalid-argument', '會員年度不正確');
     }
+    // 依畫面選取順序對應同名會員，不回傳 UID。舊版呼叫仍可只傳年度。
+    const {memberIds, statusFilter} = request.data;
+    if (memberIds !== undefined && (!Array.isArray(memberIds) ||
+        memberIds.some((id) => !cleanString(id, 128) || id.length > 128 || id.includes('/')) ||
+        new Set(memberIds).size !== memberIds.length)) {
+      throw new HttpsError('invalid-argument', '名冊選取資料不正確');
+    }
+    const selection = memberIds && new Map(memberIds.map((id, i) => [id, i]));
     const snapshot = await bookingDb.collection('membershipPeriods')
-      .where('membershipYear', '==', membershipYear).get();
+      .where('membershipYear', 'in', [membershipYear, String(membershipYear)]).get();
     const periodItems = snapshot.docs.map((doc) => ({
       id: doc.id,
       data: doc.data() || {},
-    }));
-    const memberUids = Array.from(new Set(periodItems
+    })).filter((item) => !selection || selection.has(item.data.memberUid));
+    const memberUids = memberIds || Array.from(new Set(periodItems
       .map((item) => cleanString(item.data.memberUid, 128))
       .filter(Boolean)));
-    const memberNames = {};
+    const memberNames = Object.create(null);
     if (memberUids.length) {
       const memberSnaps = await bookingDb.getAll(...memberUids.map((memberUid) =>
         bookingDb.collection('members').doc(memberUid)));
@@ -393,11 +403,20 @@ exports.getAnnualMemberRosterExport = onCall(
         );
       });
     }
+    const rows = buildAnnualRosterExportRows(
+      periodItems, memberNames, taipeiDateString(), selection,
+    );
+    // 僅明確篩選無會籍的管理清單時，允許匯出已核對姓名的選取列。
+    if (selection && ['pending', 'not_joining', 'missing'].includes(statusFilter)) {
+      const withPeriod = new Set(rows.map((row) => row.selectionIndex));
+      selection.forEach((selectionIndex, id) => {
+        if (!withPeriod.has(selectionIndex) && memberNames[id]) {
+          rows.push({selectionIndex, memberName: memberNames[id]});
+        }
+      });
+    }
     return {
-      membershipYear,
-      rows: buildAnnualRosterExportRows(
-        periodItems, memberNames, taipeiDateString(),
-      ),
+      membershipYear, rows,
       generatedAt: new Date().toISOString(),
     };
   },
@@ -5649,6 +5668,7 @@ exports.updateMembershipPeriodClassification = onCall(
     const identity = await getAuthenticatedMember(request);
     const input = request.data || {};
     const periodId = cleanString(input.membershipPeriodId, 128);
+    const financialRecordId = cleanString(input.financialRecordId, 128);
     const membershipPlan = cleanString(input.membershipPlan, 30);
     const reason = cleanString(input.reason, 500);
     const requestId = cleanString(input.requestId, 128);
@@ -5661,17 +5681,22 @@ exports.updateMembershipPeriodClassification = onCall(
       actorUid, 'classification', periodId, requestId,
     );
     const periodRef = bookingDb.collection('membershipPeriods').doc(periodId);
+    const financeRef = financialRecordId ?
+      bookingDb.collection('financialRecords').doc(financialRecordId) : null;
     const operationRef = bookingDb.collection('membershipPeriodOperations')
       .doc(operationId);
     return bookingDb.runTransaction(async (transaction) => {
-      const [actorSnap, periodSnap, operationSnap] = await Promise.all([
+      const [actorSnap, periodSnap, operationSnap, financeSnap] = await Promise.all([
         transaction.get(bookingDb.collection('members').doc(actorUid)),
         transaction.get(periodRef), transaction.get(operationRef),
+        financeRef ? transaction.get(financeRef) : Promise.resolve(null),
       ]);
       if (operationSnap.exists) {
         const saved = operationSnap.data() || {};
         if (saved.action !== 'classification' ||
-            saved.membershipPeriodId !== periodId) {
+            saved.membershipPeriodId !== periodId ||
+            (saved.financialRecordId || '') !== financialRecordId ||
+            (saved.membershipPlan && saved.membershipPlan !== membershipPlan)) {
           throw new HttpsError('already-exists', '請求識別碼已用於其他操作');
         }
         return {ok: true, idempotent: true};
@@ -5681,6 +5706,8 @@ exports.updateMembershipPeriodClassification = onCall(
       }
       const actor = actorSnap.data() || {};
       const period = periodSnap.data() || {};
+      const finance = financeSnap && financeSnap.exists ?
+        financeSnap.data() || {} : null;
       const targetRef = bookingDb.collection('members').doc(period.memberUid || '');
       const targetSnap = await transaction.get(targetRef);
       if (!targetSnap.exists) throw new HttpsError('not-found', '找不到會員資料');
@@ -5695,7 +5722,32 @@ exports.updateMembershipPeriodClassification = onCall(
       )) {
         throw new HttpsError('failed-precondition', '銀爸銀媽分類自 2027 年起適用');
       }
-      if (period.membershipPlan === membershipPlan) {
+      if (financeRef) {
+        const linkedFinanceIds = new Set([
+          period.financialRecordId,
+          ...(Array.isArray(period.financialRecordIds) ?
+            period.financialRecordIds : []),
+        ].filter(Boolean));
+        if (!financeSnap || !financeSnap.exists ||
+            Number(period.membershipYear) < 2027 ||
+            period.membershipType !== 'annual' ||
+            ['revoked', 'cancelled', 'resigned'].includes(period.status) ||
+            (finance.status || 'active') !== 'active' ||
+            cleanString(finance.memberId || finance.memberUid, 128) !==
+              period.memberUid ||
+            financialRecordMembershipYear(finance) !==
+              Number(period.membershipYear) ||
+            finance.type !== period.membershipType ||
+            (finance.membershipPeriodId && finance.membershipPeriodId !== periodId) ||
+            (linkedFinanceIds.size ? !linkedFinanceIds.has(financialRecordId) :
+              finance.membershipPeriodId !== periodId)) {
+          throw new HttpsError(
+            'failed-precondition', '財務紀錄與年度資格不一致，未更新分類',
+          );
+        }
+      }
+      if (period.membershipPlan === membershipPlan &&
+          (!finance || finance.membershipPlan === membershipPlan)) {
         return {ok: true, idempotent: true, unchanged: true};
       }
       const actorName = memberDisplayName(actor, actorUid);
@@ -5703,17 +5755,29 @@ exports.updateMembershipPeriodClassification = onCall(
         membershipPlan: period.membershipPlan || '',
         membershipPlanLabel: period.membershipPlanLabel || '',
         membershipType: period.membershipType || '',
+        financialMembershipPlan: finance ? finance.membershipPlan || '' : '',
       };
       const after = {
         membershipPlan,
         membershipPlanLabel: membershipPlanLabel(membershipPlan),
         membershipType: period.membershipType || '',
+        financialMembershipPlan: finance ? membershipPlan : '',
       };
-      transaction.update(periodRef, Object.assign({}, after, {
+      transaction.update(periodRef, {
+        membershipPlan,
+        membershipPlanLabel: after.membershipPlanLabel,
         updatedAt: SERVER_TS(),
         updatedByUid: actorUid,
         updatedByName: actorName,
-      }));
+      });
+      if (financeRef) {
+        transaction.update(financeRef, {
+          membershipPlan,
+          updatedAt: SERVER_TS(),
+          updatedByUid: actorUid,
+          updatedByName: actorName,
+        });
+      }
       transaction.set(
         bookingDb.collection('membershipPeriodAuditLogs').doc(operationId),
         membershipPeriodAuditData(
@@ -5724,6 +5788,8 @@ exports.updateMembershipPeriodClassification = onCall(
       transaction.set(operationRef, {
         action: 'classification',
         membershipPeriodId: periodId,
+        financialRecordId,
+        membershipPlan,
         memberUid: period.memberUid,
         membershipYear: period.membershipYear,
         actorUid,

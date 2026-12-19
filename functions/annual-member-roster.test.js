@@ -33,6 +33,12 @@ vm.runInContext([
   extractFunction(frontend, '_buildAnnualRosterRows'),
   extractFunction(frontend, '_currentMemberStats'),
   extractFunction(frontend, '_annualRosterStats'),
+  extractFunction(frontend, '_membershipUiYear'),
+  extractFunction(frontend, '_annualRosterSummaryHtml'),
+  extractFunction(frontend, '_matchesRosterPlan'),
+  extractFunction(frontend, '_annualRosterFilteredRows'),
+  extractFunction(frontend, '_memberStatCard'),
+  extractFunction(frontend, '_selectAnnualRosterYear'),
   extractFunction(frontend, '_annualRosterPlanOptionsHtml'),
   extractFunction(frontend, '_annualRosterMissingDetails'),
 ].join('\n'), context);
@@ -78,7 +84,9 @@ const periods = [
     membershipPlan: 'annual_standard', membershipPlanLabel: '一般年費',
     expiryDate: '2026-12-31', status: 'expired'},
   {memberUid: 'annualA', memberName: '一般會員', membershipYear: 2027,
-    membershipPlan: 'annual_senior', membershipPlanLabel: '銀爸銀媽',
+    membershipType: 'annual', membershipPlan: 'annual_unclassified',
+    financialRecordIds: ['paidA'],
+    membershipPlanLabel: '年費會員（待分類）',
     startDate: '2027-01-01', expiryDate: '2027-12-31', status: 'scheduled'},
   {memberUid: 'monthlyA', membershipYear: 2026, membershipPlan: 'monthly',
     membershipPlanLabel: '月費', expiryDate: '2026-08-31', status: 'expired'},
@@ -107,6 +115,10 @@ const periods = [
     expiryDate: '2029-12-31', status: 'scheduled', membershipOrigin: 'renewal'},
 ];
 
+context.financeRecords = [{
+  memberId: 'annualA', type: 'annual', membershipYear: 2026,
+  membershipPlan: 'annual_senior', status: 'active', amount: 1000,
+}];
 const rows2026 = context._buildAnnualRosterRows(2026, periods, members);
 assert.strictEqual(rows2026.filter((row) => row.memberUid === 'monthlyA').length, 1);
 assert.strictEqual(rows2026.find((row) => row.memberUid === 'monthlyA').expiryDate, '2026-10-31');
@@ -117,8 +129,17 @@ assert.strictEqual(rows2026.find((row) => row.memberUid === 'missingA').status, 
 assert.strictEqual(rows2026.find((row) => row.memberUid === 'missingA').statusLabel, '尚無年度紀錄');
 assert.strictEqual(rows2026.some((row) => row.memberUid === 'futureA'), false);
 assert.strictEqual(rows2026.some((row) => row.memberUid === 'pendingA'), false);
+const stats2026 = context._annualRosterStats(rows2026);
+assert.strictEqual(stats2026.total, 5);
+assert.strictEqual(stats2026.annual, 4);
+assert.strictEqual(stats2026.monthly, 1);
+assert.strictEqual(stats2026.senior, 0);
 
 context.financeRecords = [{
+  id: 'paidA', memberId: 'annualA', type: 'annual', membershipYear: 2027,
+  membershipPlan: 'annual_senior', membershipExpiry: '2027-12-31',
+  status: 'active', amount: 1000,
+}, {
   memberId: 'missingA', type: 'annual', membershipYear: 2027,
   membershipExpiry: '2027-12-31', status: 'active', amount: 1000,
 }, {
@@ -149,9 +170,78 @@ assert.strictEqual(rows2027.find((row) => row.memberUid === 'invalidA').paymentD
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'notRenewedA').status, 'pending');
 const stats2027 = context._annualRosterStats(rows2027);
 assert.strictEqual(stats2027.total, 2);
-assert.strictEqual(stats2027.annual, 2);
+assert.strictEqual(stats2027.annual, 0);
 assert.strictEqual(stats2027.monthly, 0);
 assert.strictEqual(stats2027.senior, 1);
+assert.strictEqual(stats2027.unclassified, 1);
+assert.strictEqual(stats2027.total, stats2027.annual+stats2027.monthly+stats2027.senior+stats2027.unclassified);
+assert(context._annualRosterSummaryHtml(rows2027).includes('1 位年費會員的子分類仍待人工確認'));
+Object.assign(context, {membershipPeriodsCache: periods, usersCache: members,
+  membershipYearDecisionsCache: [], _memberSearch: '', _annualRosterStatusFilter: '',
+  _memberMsTypeFilter: '', renderManage() {}});
+const filteredUids = () => Array.from(context._annualRosterFilteredRows(), row => row.memberUid);
+context._annualRosterPlanFilter = 'annual_standard';
+assert.deepStrictEqual(filteredUids(), []);
+context._annualRosterPlanFilter = 'annual_unclassified';
+assert.deepStrictEqual(filteredUids(), ['renewalA']);
+const seniorCard = context._memberStatCard('銀爸銀媽', 1, 'blue', 'annual_senior');
+vm.runInContext(seniorCard.match(/onclick="([^"]+)"/)[1], context);
+assert.deepStrictEqual(filteredUids(), ['annualA']);
+context._selectAnnualRosterYear(2028);
+assert.strictEqual(context._annualRosterPlanFilter, '');
+context._annualRosterPlanFilter = 'annual_standard';
+assert.deepStrictEqual(filteredUids(), ['annualA']);
+context._selectAnnualRosterYear(2027);
+const confirmed = periods.map(p => p.memberUid === 'renewalA' && p.membershipYear === 2027 ?
+  {...p, membershipPlan:'annual_standard'} : p);
+const confirmedRows = context._buildAnnualRosterRows(2027, confirmed, members, '2026-11-12');
+assert(!context._annualRosterSummaryHtml(confirmedRows).includes('待人工確認'));
+assert.strictEqual(context._annualRosterStats(confirmedRows).annual, 1);
+assert.strictEqual(confirmedRows.find(r => r.memberUid === 'renewalA').membershipPlanLabel, '一般年費');
+for (const override of [{id:'unlinked'}, {status:'void'}, {membershipYear:2028}]) {
+  const original = context.financeRecords[0];
+  context.financeRecords[0] = {...original, ...override};
+  assert.strictEqual(context._annualRosterStats(context._buildAnnualRosterRows(
+    2027, periods, members, '2026-11-12',
+  )).unclassified, 2);
+  context.financeRecords[0] = original;
+}
+const toPlan = (plan) => periods.map((period) =>
+  period.memberUid === 'annualA' && period.membershipYear === 2027 ?
+    {...period, membershipPlan: plan, membershipPlanLabel: ''} : period);
+for (const [plan, expected] of [['annual_senior', 1], ['annual_standard', 0]]) {
+  const edited = context._buildAnnualRosterRows(
+    2027, toPlan(plan), members, '2026-11-12',
+  );
+  const stats = context._annualRosterStats(edited);
+  assert.strictEqual(stats.total, 2);
+  assert.strictEqual(stats.senior, expected);
+  assert.strictEqual(stats.annual, 1 - expected);
+  assert.strictEqual(stats.unclassified, 1);
+}
+context.financeRecords.push({...context.financeRecords[0], id: 'duplicate'});
+assert.strictEqual(context._annualRosterStats(context._buildAnnualRosterRows(
+  2027, periods, members, '2026-11-12',
+)).total, 2);
+context.financeRecords.pop();
+const stats2028 = context._annualRosterStats([
+  {status:'scheduled',membershipType:'annual',membershipPlan:'annual_standard'},
+  {status:'scheduled',membershipType:'annual',membershipPlan:'annual_senior'},
+  {status:'qualified',membershipType:'monthly',membershipPlan:'monthly'},
+  {status:'pending',membershipType:'annual',membershipPlan:'annual_standard'},
+]);
+assert.strictEqual(stats2028.total, 3);
+assert.strictEqual(stats2028.annual, 1);
+assert.strictEqual(stats2028.monthly, 1);
+assert.strictEqual(stats2028.senior, 1);
+const senior2028Periods = periods.map((period) =>
+  period.memberUid === 'annualA' && period.membershipYear === 2028 ?
+    {...period, membershipPlan: 'annual_senior', membershipPlanLabel: '銀爸銀媽'} : period);
+const senior2028 = context._buildAnnualRosterRows(
+  2028, senior2028Periods, members, '2028-01-01',
+);
+assert.strictEqual(context._annualRosterStats(senior2028).senior, 1);
+assert.strictEqual(senior2028.find((row) => row.memberUid === 'annualA').status, 'qualified');
 const convertedMember = {converted:{status:'approved', membershipType:'monthly'}};
 const convertedPeriods = [
   {memberUid:'converted', membershipYear:2026, membershipType:'monthly',

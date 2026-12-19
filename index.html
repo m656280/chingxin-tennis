@@ -5214,7 +5214,23 @@ function _buildAnnualRosterRows(year,periods,members,nowDate,decisions){
       return String(b.expiryDate||'').localeCompare(String(a.expiryDate||''));
     })[0]||{};
     var plan=representative.membershipPlan||'';
-    var planLabel=representative.membershipPlanLabel||({annual_standard:'一般年費',annual_senior:'銀爸銀媽',monthly:'月費'}[plan]||'—');
+    var annualSubtype=Number(year)>=2027&&(representative.membershipType==='annual'
+      ||(!representative.membershipType&&plan.indexOf('annual_')===0));
+    // 已確認的年度分類優先；舊資料只接受同會員、同年度、明確關聯的有效年費子分類。
+    if(annualSubtype&&plan!=='annual_standard'&&plan!=='annual_senior'){
+      var linkedIds=[representative.financialRecordId].concat(representative.financialRecordIds||[]).filter(Boolean);
+      var paidPlans=new Set(paymentRecords.filter(function(record){
+        return record.type==='annual'&&(!record.membershipPeriodId||record.membershipPeriodId===representative.id)
+          &&(linkedIds.length?linkedIds.includes(record.id):representative.id&&record.membershipPeriodId===representative.id)
+          &&(record.membershipPlan==='annual_standard'||record.membershipPlan==='annual_senior');
+      }).map(function(record){return record.membershipPlan;}));
+      plan=paidPlans.size===1?Array.from(paidPlans)[0]:'annual_unclassified';
+    }
+    if(Number(year)<2027&&plan==='annual_senior')plan='annual_standard';
+    var planLabels={annual_standard:'一般年費',annual_senior:'銀爸銀媽',annual_unclassified:'年費會員（待分類）',monthly:'月費'};
+    var planLabel=annualSubtype||plan!==(representative.membershipPlan||'')
+      ?(planLabels[plan]||'—')
+      :(representative.membershipPlanLabel||planLabels[plan]||'—');
     var expiry=annualPeriod?annualPeriod.expiryDate:rosterPeriods.reduce(function(latest,period){
       return String(period.expiryDate||'')>latest?String(period.expiryDate):latest;
     },'');
@@ -5223,6 +5239,7 @@ function _buildAnnualRosterRows(year,periods,members,nowDate,decisions){
     rows.push({
       memberUid:uid,
       memberName:representative.memberName||member.realName||member.displayName||uid,
+      membershipYear:Number(year),
       membershipType:representative.membershipType||(plan==='monthly'?'monthly':plan?'annual':''),
       membershipPlan:plan,
       membershipPlanLabel:planLabel,
@@ -5269,6 +5286,7 @@ function _changeAnnualRosterYear(delta){
   var nextIndex=Math.max(0,Math.min(years.length-1,index+Number(delta||0)));
   if(nextIndex===index)return;
   _annualRosterYear=years[nextIndex];
+  _memberMsTypeFilter='';
   _annualRosterPlanFilter='';
   _annualRosterPage=1;
   renderManage();
@@ -5276,6 +5294,7 @@ function _changeAnnualRosterYear(delta){
 
 function _selectAnnualRosterYear(value){
   _annualRosterYear=Number(value);
+  _memberMsTypeFilter='';
   _annualRosterPlanFilter='';
   _annualRosterStatusFilter='';
   _annualRosterPage=1;
@@ -5295,9 +5314,8 @@ function _annualRosterYearControlsHtml(){
 
 function _annualRosterSummaryHtml(rows){
   var stats=_annualRosterStats(rows);
-  var official=stats.official;
   var paymentDerived=(rows||[]).filter(function(row){return row.paymentDerived;}).length;
-  var unclassifiedAnnual=official.filter(function(row){return row.membershipPlan==='annual_unclassified';}).length;
+  var unclassifiedAnnual=stats.unclassified;
   var supportsSenior=Number(_annualRosterYear)>=2027;
   return '<section class="annualRosterSummary">'
     +'<div class="annualRosterSummaryTitle"><div><strong>'+_annualRosterYear+' 年度會員名冊</strong><div style="font-size:11px;color:var(--color-text-muted);margin-top:3px">期間：'+_annualRosterYear+'/01/01－'+_annualRosterYear+'/12/31</div></div>'
@@ -5306,7 +5324,7 @@ function _annualRosterSummaryHtml(rows){
     +(unclassifiedAnnual?'<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;background:#fff4dc;color:#8a681f;font-size:11px">'+unclassifiedAnnual+' 位年費會員的子分類仍待人工確認。</div>':'')
     +'<div class="annualRosterStats'+(supportsSenior?'':' three')+'">'
       +'<div class="annualRosterStat"><strong>'+stats.total+'</strong><span>總會員</span></div>'
-      +'<div class="annualRosterStat"><strong>'+stats.annual+'</strong><span>年費會員</span></div>'
+      +'<div class="annualRosterStat"><strong>'+stats.annual+'</strong><span>'+(supportsSenior?'一般年費':'年費會員')+'</span></div>'
       +'<div class="annualRosterStat"><strong>'+stats.monthly+'</strong><span>月費會員</span></div>'
       +(supportsSenior?'<div class="annualRosterStat"><strong>'+stats.senior+'</strong><span>銀爸銀媽</span></div>':'')
     +'</div></section>';
@@ -5319,10 +5337,21 @@ function _annualRosterStats(rows){
   return {
     official:official,
     total:official.length,
-    annual:official.filter(function(row){return row.membershipType==='annual';}).length,
+    annual:official.filter(function(row){
+      return row.membershipType==='annual'&&(row.membershipYear<2027||row.membershipPlan==='annual_standard');
+    }).length,
+    unclassified:official.filter(function(row){
+      return row.membershipYear>=2027&&row.membershipPlan==='annual_unclassified';
+    }).length,
     monthly:official.filter(function(row){return row.membershipType==='monthly';}).length,
-    senior:official.filter(function(row){return row.membershipPlan==='annual_senior';}).length
+    senior:official.filter(function(row){return row.membershipType==='annual'&&row.membershipPlan==='annual_senior';}).length
   };
+}
+
+function _matchesRosterPlan(row,filter){
+  if(!filter)return true;
+  return filter==='annual'||filter==='monthly'
+    ?row.membershipType===filter:row.membershipPlan===filter;
 }
 
 function _annualRosterFilteredRows(){
@@ -5330,18 +5359,19 @@ function _annualRosterFilteredRows(){
   var query=(_memberSearch||'').trim().toLowerCase();
   return rows.filter(function(row){
     if(query&&String(row.memberName||'').toLowerCase().indexOf(query)<0)return false;
-    if(_annualRosterPlanFilter==='annual'&&row.membershipType!=='annual')return false;
-    if(_annualRosterPlanFilter&&_annualRosterPlanFilter!=='annual'&&row.membershipPlan!==_annualRosterPlanFilter)return false;
+    if(!_matchesRosterPlan(row,_annualRosterPlanFilter))return false;
     if(_annualRosterStatusFilter&&row.status!==_annualRosterStatusFilter)return false;
     return true;
   });
 }
 
-function _annualRosterPlanOptionsHtml(){
-  if(Number(_annualRosterYear)<2027){
-    return '<option value="">全部會員類型</option><option value="annual"'+(_annualRosterPlanFilter==='annual'?' selected':'')+'>年費會員</option><option value="monthly"'+(_annualRosterPlanFilter==='monthly'?' selected':'')+'>月費</option>';
-  }
-  return '<option value="">全部會員類型</option><option value="annual_standard"'+(_annualRosterPlanFilter==='annual_standard'?' selected':'')+'>一般年費</option><option value="annual_senior"'+(_annualRosterPlanFilter==='annual_senior'?' selected':'')+'>銀爸銀媽</option><option value="monthly"'+(_annualRosterPlanFilter==='monthly'?' selected':'')+'>月費</option>';
+function _annualRosterPlanOptionsHtml(title){
+  var options=Number(_annualRosterYear)<2027
+    ?{annual:'年費會員',monthly:'月費'}
+    :{annual_standard:'一般年費',annual_senior:'銀爸銀媽',monthly:'月費',annual_unclassified:'年費待分類'};
+  return '<option value="">'+(title||'全部會員類型')+'</option>'+Object.keys(options).map(function(key){
+    return '<option value="'+key+'"'+(_annualRosterPlanFilter===key?' selected':'')+'>'+options[key]+'</option>';
+  }).join('');
 }
 
 function _annualRosterTableHtml(){
@@ -5386,6 +5416,7 @@ function _openAnnualRosterMember(uid){
   var member=usersCache[uid]||{};
   _memberUiSection='manage';
   _memberSearch=member.realName||member.displayName||'';
+  _memberMsTypeFilter='';
   _annualRosterPlanFilter='';
   _annualRosterStatusFilter='';
   renderManage();
@@ -5572,7 +5603,8 @@ function _renderMembersTab(el){
       ?_annualRosterStats(annualRows):_currentMemberStats(usersCache,annualRows);
     html+='<div class="memberCurrentStats" style="display:flex;gap:8px;margin-bottom:12px">'
       +_memberStatCard('總會員',currentStats.total,'#2a4a2e','')
-      +_memberStatCard('年費會員',currentStats.annual,'#2a5a9a','annual')
+      +(Number(_annualRosterYear)>=2027?_memberStatCard('一般年費',currentStats.annual,'#2a5a9a','annual_standard')
+        :_memberStatCard('年費會員',currentStats.annual,'#2a5a9a','annual'))
       +_memberStatCard('月費會員',currentStats.monthly,'#8a6020','monthly')
       +(Number(_annualRosterYear)>=2027?_memberStatCard('銀爸銀媽',currentStats.senior,'#8e3bbd','annual_senior'):'')
       +'</div>';
@@ -5728,9 +5760,7 @@ function _renderMembersTab(el){
       '</div>'+
       (adminLike?'<div style="display:flex;gap:8px;margin-top:6px">'+
         '<select style="flex:1;min-width:0;padding:6px 8px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text-primary);font-size:12px" onchange="_annualRosterPlanFilter=this.value;_renderMemberListInTab()">'+
-          (Number(_annualRosterYear)<2027
-            ?'<option value="">全部年度分類</option><option value="annual"'+(_annualRosterPlanFilter==='annual'?' selected':'')+'>年費會員</option><option value="monthly"'+(_annualRosterPlanFilter==='monthly'?' selected':'')+'>月費</option>'
-            :'<option value="">全部年度分類</option><option value="annual_standard"'+(_annualRosterPlanFilter==='annual_standard'?' selected':'')+'>一般年費</option><option value="annual_senior"'+(_annualRosterPlanFilter==='annual_senior'?' selected':'')+'>銀爸銀媽</option><option value="monthly"'+(_annualRosterPlanFilter==='monthly'?' selected':'')+'>月費</option>')+
+          _annualRosterPlanOptionsHtml('全部年度分類')+
         '</select>'+
         '<select style="flex:1;min-width:0;padding:6px 8px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text-primary);font-size:12px" onchange="_annualRosterStatusFilter=this.value;_renderMemberListInTab()">'+
           '<option value="">全部資格狀態</option><option value="qualified"'+(_annualRosterStatusFilter==='qualified'?' selected':'')+'>正式會員</option><option value="scheduled"'+(_annualRosterStatusFilter==='scheduled'?' selected':'')+'>已繳待生效</option><option value="pending"'+(_annualRosterStatusFilter==='pending'?' selected':'')+'>待續會</option><option value="not_joining"'+(_annualRosterStatusFilter==='not_joining'?' selected':'')+'>今年不加入</option><option value="resigned"'+(_annualRosterStatusFilter==='resigned'?' selected':'')+'>年度離會</option><option value="missing"'+(_annualRosterStatusFilter==='missing'?' selected':'')+'>尚無年度紀錄</option>'+
@@ -5953,11 +5983,8 @@ function _renderMemberListInTab(){
     /* ── 角色篩選（純 role 欄位，不混入 membershipType）── */
     if(_memberRoleFilter && m.role !== _memberRoleFilter) return false;
     var filterMembership=adminLike&&(Number(_annualRosterYear)>=2027||row.hasEffectiveAnnualPeriod)?row:m;
-    if(_memberMsTypeFilter==='annual'&&filterMembership.membershipType!=='annual')return false;
-    if(_memberMsTypeFilter==='monthly'&&filterMembership.membershipType!=='monthly')return false;
-    if(_memberMsTypeFilter==='annual_senior'&&filterMembership.membershipPlan!=='annual_senior')return false;
-    if(adminLike&&_annualRosterPlanFilter==='annual'&&row.membershipType!=='annual')return false;
-    if(adminLike&&_annualRosterPlanFilter&&_annualRosterPlanFilter!=='annual'&&row.membershipPlan!==_annualRosterPlanFilter)return false;
+    if(!_matchesRosterPlan(filterMembership,_memberMsTypeFilter))return false;
+    if(adminLike&&!_matchesRosterPlan(row,_annualRosterPlanFilter))return false;
     if(adminLike&&_annualRosterStatusFilter&&row.status!==_annualRosterStatusFilter)return false;
     return true;
   }).sort(function(a,b){
@@ -6234,12 +6261,14 @@ function _currentMemberStats(members,annualRows){
 }
 
 function _memberStatCard(label, count, color, filterVal){
-  var active = _memberMsTypeFilter === filterVal && filterVal !== '';
+  var annualView=Number(_annualRosterYear)>=2027;
+  var active = (annualView?_annualRosterPlanFilter:_memberMsTypeFilter) === filterVal && filterVal !== '';
   var border  = active ? '2px solid '+color : '1px solid var(--color-border-soft)';
   var bg      = active ? 'rgba(0,0,0,0.04)' : 'var(--color-surface)';
   var handler = filterVal
     ? 'onclick="_memberMsTypeFilter=(_memberMsTypeFilter===\''+filterVal+'\'?\'\':\''+filterVal+'\');_memberRoleFilter=\'\';_renderMemberListInTab()"'
     : 'onclick="_memberMsTypeFilter=\'\';_renderMemberListInTab()"';
+  if(annualView)handler='onclick="_annualRosterPlanFilter=(_annualRosterPlanFilter===\''+filterVal+'\'?\'\':\''+filterVal+'\');_memberRoleFilter=\'\';_annualRosterPage=1;renderManage()"';
   return '<div '+handler+' style="flex:1;min-width:0;border:'+border+';border-radius:8px;padding:8px 6px;background:'+bg+';cursor:pointer">'
     +'<div style="font-size:19px;font-weight:700;color:'+color+'">'+count+'</div>'
     +'<div style="font-size:10.5px;color:var(--color-text-muted);margin-top:1px;white-space:nowrap">'+label+'</div>'
@@ -9883,12 +9912,9 @@ function _expFallbackCopy(text){
 
 /* ═══════════════════════════════════════════════════════════════════
    會員名冊匯出（PDF / Excel-CSV）
-   - 資料來源：usersCache（Firestore members，已由 app 載入）
-   - 僅匯出正常會員：排除 pending / blocked / rejected / deleted
-     （與會員管理頁統計卡、名錄清單同一套篩選）
+   - 沿用年度名冊搜尋、分類與狀態；預設匯出統計中的有效及待生效會員
+   - Callable 驗證權限與所選年度，依序號核對畫面資料
    - 不含電話 / Email / LINE UID / Firebase UID 等個資
-   - 匯出前選「會員類別（年費/月費）＋年度」；兩類分開成冊不混用
-   - 排序：入會繳費日期舊→新，同日依姓名（zh-Hant）升冪；流水號依排序重編
    - PDF 沿用財務報表列印頁架構（A4 直式 + 分享 PDF）
    - Excel 沿用財務 CSV 架構（UTF-8 BOM，Excel 可直接開啟）
    ═══════════════════════════════════════════════════════════════════ */
@@ -9988,16 +10014,35 @@ function _prepMemberRosterData(year, msType){
 
 function _fetchAnnualRosterExportData(year){
   if(!isAdminLike())return Promise.reject(new Error('僅 Owner／Admin 可匯出年度會員名冊'));
-  return _callBookingFunction('getAnnualMemberRosterExport',{membershipYear:Number(year)}).then(function(result){
-    var rows=(result&&result.rows)||[];
-    if(_annualRosterPlanFilter==='annual')rows=rows.filter(function(row){return row.membershipType==='annual';});
-    else if(_annualRosterPlanFilter)rows=rows.filter(function(row){return row.membershipPlan===_annualRosterPlanFilter;});
-    if(_annualRosterStatusFilter)rows=rows.filter(function(row){return row.status===_annualRosterStatusFilter;});
+  if(!membershipPeriodsLoaded||Number(year)!==Number(_annualRosterYear)){
+    return Promise.reject(new Error('年度名冊尚未載入，請稍後再試'));
+  }
+  // 點擊時固定年度與完整篩選結果，不受分頁或等待期間切換年度影響。
+  var statusFilter=_annualRosterStatusFilter;
+  var selected=_annualRosterFilteredRows();
+  if(!statusFilter)selected=_annualRosterStats(selected).official;
+  return _callBookingFunction('getAnnualMemberRosterExport',{
+    membershipYear:Number(year),statusFilter:statusFilter,
+    memberIds:selected.map(function(row){return row.memberUid;})
+  }).then(function(result){
+    var data=result&&result.data;
+    if(!data||Number(data.membershipYear)!==Number(year)||!Array.isArray(data.rows)){
+      throw new Error('無法確認匯出年度，請重新載入名冊');
+    }
+    var rows=data.rows.slice().sort(function(a,b){return a.selectionIndex-b.selectionIndex;});
+    if(rows.length!==selected.length||rows.some(function(row,i){
+      var shown=selected[i];
+      return row.selectionIndex!==i||(row.status&&row.status!==shown.status)
+        ||(row.expiryDate||'')!==shown.expiryDate
+        ||(Number(year)>=2027&&row.membershipPlan&&row.membershipPlan!=='annual_unclassified'
+          &&row.membershipPlan!==shown.membershipPlan);
+    }))throw new Error('年度名冊已變動，請重新載入後再匯出');
     var now=new Date();
     return {
       year:Number(year),
       rows:rows.map(function(row,index){
-        return [index+1,row.memberName||'未指定會員',row.membershipPlanLabel||'—',(row.expiryDate||'—').replace(/-/g,'/'),row.statusLabel||'—'];
+        var shown=selected[index];
+        return [index+1,row.memberName||'未指定會員',shown.membershipPlanLabel||'—',(row.expiryDate||'—').replace(/-/g,'/'),shown.statusLabel||'—'];
       }),
       total:rows.length,
       dateStr:now.getFullYear()+'/'+String(now.getMonth()+1).padStart(2,'0')+'/'+String(now.getDate()).padStart(2,'0')
@@ -10008,11 +10053,11 @@ function _fetchAnnualRosterExportData(year){
 /* 匯出入口：直接使用目前年度與篩選，資料由 Callable 重新驗證角色後提供。 */
 function exportMemberRosterPDF(){
   if(!isAdminLike()){ showToast('僅管理員可匯出'); return; }
-  _runRosterExportPDF(_annualRosterYear);
+  return _runRosterExportPDF(_annualRosterYear);
 }
 function exportMemberRosterExcel(){
   if(!isAdminLike()){ showToast('僅管理員可匯出'); return; }
-  _runRosterExportCSV(_annualRosterYear);
+  return _runRosterExportCSV(_annualRosterYear);
 }
 
 /* ── 會員年度選擇 sheet（PDF/CSV 共用）── */
@@ -10083,21 +10128,21 @@ function _confirmRosterYearExport(kind){
 /* 匯出會員名冊（PDF）— 開啟 A4 直式列印頁（與財務 PDF 同路徑） */
 function _runRosterExportPDF(year){
   showToast('正在準備會員名冊…');
-  _fetchAnnualRosterExportData(year).then(function(d){
-    if(!d.total){ showToast(year+' 年度沒有符合條件的會員可匯出'); return; }
+  var samePage=/Line\/|iPad|iPhone|iPod/i.test(navigator.userAgent);
+  var w=samePage?null:window.open('', '_blank');
+  return _fetchAnnualRosterExportData(year).then(function(d){
+    if(!d.total){ if(w)w.close(); showToast(year+' 年度沒有符合條件的會員可匯出'); return; }
     var html = _buildMemberRosterPDFHtml(d);
-    var _pdfIsLine = /Line\//i.test(navigator.userAgent);
-    var _pdfIsIOS  = /iPad|iPhone|iPod/.test(navigator.userAgent);
-    if(_pdfIsLine || _pdfIsIOS){
+    if(samePage){
       document.open('text/html', 'replace');
       document.write(html);
       document.close();
     } else {
-      var w = window.open('', '_blank');
       if(w){ w.document.open('text/html','replace'); w.document.write(html); w.document.close(); }
       else { showToast('請允許彈出視窗後重試'); }
     }
   }).catch(function(error){
+    if(w)w.close();
     console.error('member roster PDF export error:',error);
     showToast((error&&error.message)||'會員名冊匯出失敗');
   });
@@ -10106,7 +10151,7 @@ function _runRosterExportPDF(year){
 /* 匯出會員名冊（Excel）— CSV（UTF-8 BOM），沿用財務 CSV 下載出口 */
 function _runRosterExportCSV(year){
   showToast('正在準備會員名冊…');
-  _fetchAnnualRosterExportData(year).then(function(d){
+  return _fetchAnnualRosterExportData(year).then(function(d){
     if(!d.total){ showToast(year+' 年度沒有符合條件的會員可匯出'); return; }
     function esc(v){
       var s = String(v===null||v===undefined?'':v).replace(/"/g,'""');
@@ -10611,8 +10656,7 @@ async function submitFinanceRecord(){
         }
       }
     }
-    submitEditFinanceRecord(type, member, date, amount, note, _mYearE, _mPeriodE, _bYedit, _bMedit);
-    return;
+    return submitEditFinanceRecord(type, member, date, amount, note, _mYearE, _mPeriodE, _bYedit, _bMedit);
   }
 
   if(!db){ showToast('無法連線，請稍後再試'); return; }
@@ -10799,6 +10843,31 @@ function submitEditFinanceRecord(type, member, date, amount, note, membershipYea
   var _activateMembership2 = !_msType2 || _membershipStart2<=formatDate(today);
   var _updaterName = currentUser ? (currentUser.realName||currentUser.displayName||'') : '';
   var _updaterUid  = currentUser ? (currentUser.uid||currentUser.userId||'') : '';
+  var _membershipPlan2=_msType2==='annual'&&_mYear2>=2027
+    ?((document.getElementById('finFormMembershipPlan')||{}).value||''):'';
+  var _classificationPeriods=_membershipPlan2
+    ?membershipPeriodsCache.filter(function(period){
+      return period.memberUid===member&&Number(period.membershipYear)===Number(_mYear2)
+        &&period.membershipType==='annual'
+        &&['revoked','cancelled','resigned'].indexOf(period.status)<0;
+    }):[];
+  var _classificationPeriod=_classificationPeriods.length===1?_classificationPeriods[0]:null;
+  var _needsClassificationSync=!!(_classificationPeriod&&(
+    (_origRec&&_origRec.membershipPlan||'')!==_membershipPlan2
+      ||(_classificationPeriod.membershipPlan||'')!==_membershipPlan2
+  ));
+  if(_msType2==='annual'&&_membershipPlan2&&
+      (!_classificationPeriod)&&(_origRec&&_origRec.membershipPlan||'')!==_membershipPlan2){
+    showToast('無法確認唯一年度資格，未更新年費子分類');return;
+  }
+  if(_needsClassificationSync&&(!_origRec||_origRec.type!=='annual'
+      ||(_origRec.memberId||_origRec.memberUid)!==member
+      ||_financeRecordMembershipYear(_origRec)!==Number(_mYear2))){
+    showToast('請勿同時變更會員、年度或費用類型與年費子分類');return;
+  }
+  var classificationOnly=_needsClassificationSync&&_origRec.date===date
+    &&Number(_origRec.amount)===Number(amount)&&(_origRec.note||'')===(note||'')
+    &&_financeAccountingDate(_origRec)===_accountingDate2;
   const upd = {
     type:              type,
     memberId:          member || '',
@@ -10821,10 +10890,28 @@ function submitEditFinanceRecord(type, member, date, amount, note, membershipYea
     updatedByName:     _updaterName,
   };
   if(_wasVoid) upd.status = 'active';   // 重新啟用
-  db.collection('financialRecords').doc(_finEditId).update(upd)
+  var editId=_finEditId;
+  var _classificationPromise=Promise.resolve();
+  if(_needsClassificationSync){
+    _classificationPromise=ensureFirebaseAuth().then(function(fbUser){
+      if(!fbUser)throw new Error('無法驗證管理員身分');
+      return firebase.app().functions('asia-east1')
+        .httpsCallable('updateMembershipPeriodClassification')({
+          membershipPeriodId:_classificationPeriod.id,
+          financialRecordId:editId,
+          membershipPlan:_membershipPlan2,
+          reason:'財務紀錄編輯同步年度會員分類',
+          requestId:_newRenewalIdempotencyKey()
+        });
+    });
+  }
+  return _classificationPromise.then(function(){
+    if(classificationOnly)return;
+    return db.collection('financialRecords').doc(editId).update(upd);
+  })
     .then(function(){
       // 同步寫入 members/{uid} 會籍資料
-      if(member && _msType2 && _msExpiry2 && _activateMembership2){
+      if(!classificationOnly && member && _msType2 && _msExpiry2 && _activateMembership2){
         db.collection('members').doc(member).update({
           membershipType:   _msType2,
           membershipExpiry: _msExpiry2,
@@ -10837,15 +10924,21 @@ function submitEditFinanceRecord(type, member, date, amount, note, membershipYea
           usersCache[member].expireDate       = _msExpiry2;
         }
       }
-      var rec = financeRecords.find(function(r){ return r.id===_finEditId; });
-      if(rec){
+      var rec = financeRecords.find(function(r){ return r.id===editId; });
+      if(rec&&classificationOnly)rec.membershipPlan=_membershipPlan2;
+      if(rec&&!classificationOnly){
         rec.type=type; rec.member=_mDisplayName2; rec.memberDisplayName=_mDisplayName2;
         rec.memberRealName=_mRealName2; rec.memberNameSnapshot=_mRealName2||_mDisplayName2; rec.memberId=member||'';
         rec.date=date; rec.accountingDate=_accountingDate2; rec.year=upd.year; rec.amount=amount; rec.note=note||'';
         rec.membershipType=_msType2; rec.membershipYear=_mYear2; rec.membershipExpiry=_msExpiry2;
+        if(_needsClassificationSync)rec.membershipPlan=_membershipPlan2;
         rec.periodMonths=_mPeriod2||null;
         rec.updatedAt=upd.updatedAt; rec.updatedByName=_updaterName; rec.updatedByUid=_updaterUid;
         if(_wasVoid) rec.status = 'active';
+      }
+      if(_needsClassificationSync&&_classificationPeriod){
+        _classificationPeriod.membershipPlan=_membershipPlan2;
+        _classificationPeriod.membershipPlanLabel=_membershipPlan2==='annual_senior'?'銀爸銀媽':'一般年費';
       }
       closeFinanceForm();
       renderFinance();
@@ -10934,7 +11027,13 @@ function editFinanceRecord(id){
   if(_editPeriodSel) _editPeriodSel.value = String(parseInt(rec.periodMonths,10)||1);
   _finToggleYearRow();
   var _editPlan=document.getElementById('finFormMembershipPlan');
-  if(_editPlan&&rec.membershipPlan) _editPlan.value=rec.membershipPlan;
+  if(_editPlan&&rec.type==='annual'&&Number(_editYear)>=2027
+      &&['annual_standard','annual_senior'].indexOf(rec.membershipPlan)<0){
+    _editPlan.insertAdjacentHTML('afterbegin','<option value="">— 尚未分類 —</option>');
+    _editPlan.value='';
+  }else if(_editPlan&&rec.membershipPlan){
+    _editPlan.value=rec.membershipPlan;
+  }
   var _editAccounting=document.getElementById('finFormAccountingDate');
   if(_editAccounting) _editAccounting.value=rec.accountingDate||rec.date||'';
   // 若此紀錄已作廢，顯示警告
