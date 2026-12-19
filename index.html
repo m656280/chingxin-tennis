@@ -7528,6 +7528,13 @@ function _financeAccountingDate(record){
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : '';
 }
 
+/* 財務明細依原始登記時間由新到舊；完全同時以 document ID 穩定排序。 */
+function _compareFinanceCreatedDesc(a,b){
+  var timeA = _timestampMs(a&&a.createdAt);
+  var timeB = _timestampMs(b&&b.createdAt);
+  return timeB-timeA || String((a&&a.id)||'').localeCompare(String((b&&b.id)||''));
+}
+
 function renderFinance(){
   const el = document.getElementById('financeContent');
   if(!el) return;
@@ -7842,9 +7849,7 @@ function _renderFinDetail(source, isAdmin, fmt){
       + '</button>'
     : '';
   var html = '<div class="screenSection" style="display:flex;align-items:center">明細'+(q?'（'+filtered.length+' 筆）':'')+voidToggleBtn+'</div>';
-  var sorted = filtered.slice().sort(function(a,b){
-    return _financeAccountingDate(b).localeCompare(_financeAccountingDate(a));
-  });
+  var sorted = filtered.slice().sort(_compareFinanceCreatedDesc);
   if(!sorted.length){
     html += '<div class="emptyState"><div class="emptyStateIcon">¥</div>尚無紀錄</div>';
     return html;
@@ -8268,9 +8273,7 @@ function _renderFinCategory(query){
   if(!filtered.length){
     html += '<div class="emptyState">'+(q?'找不到符合的會員姓名':'此分類尚無紀錄')+'</div>';
   } else {
-    const sorted = filtered.slice().sort(function(a,b){
-      return _financeAccountingDate(b).localeCompare(_financeAccountingDate(a));
-    });
+    const sorted = filtered.slice().sort(_compareFinanceCreatedDesc);
     sorted.forEach(function(r){
       var rSt = r.status || 'active';
       var displayName = _finRecDisplayName(r);

@@ -123,7 +123,12 @@ frontContext._renderMonthlyBalance = () => '';
 frontContext._renderExpiringSoon = () => '';
 vm.createContext(frontContext);
 vm.runInContext([
+  extractFunction(frontend, '_timestampMs'),
   extractFunction(frontend, '_financeAccountingDate'),
+  extractFunction(frontend, '_compareFinanceCreatedDesc'),
+  extractFunction(frontend, 'renderFinance'),
+  extractFunction(frontend, '_renderFinDetail'),
+  extractFunction(frontend, '_renderFinCategory'),
   extractFunction(frontend, '_inExportRange'),
   extractFunction(frontend, '_financeMembershipPlanUi'),
   extractFunction(frontend, '_financeMemberChoices'),
@@ -142,6 +147,47 @@ assert.strictEqual(frontContext._inExportRange(
 assert.strictEqual(frontContext._financeAccountingDate({
   date: '2026-08-14', year: 2026,
 }), '2026-08-14');
+
+const financeCreatedOrder = [
+  {id: 'B', createdAt: {seconds: 200}, date: '2025-01-01', accountingDate: '2025-01-01'},
+  {id: 'C', createdAt: {seconds: 100}, date: '2027-12-31', accountingDate: '2027-01-01'},
+  {id: 'A', createdAt: {seconds: 200}, date: '2026-06-01', accountingDate: '2026-01-01'},
+].sort(frontContext._compareFinanceCreatedDesc);
+assert.deepStrictEqual(Array.from(financeCreatedOrder, (record) => record.id), ['A', 'B', 'C']);
+
+const ui = {financeContent: {}, finCategoryContent: {}};
+Object.assign(frontContext, {
+  document: {getElementById: (id) => ui[id] || null},
+  _financeAccessLevel: () => ({canWrite: true}),
+  _finViewTab: 'detail', _finMonth: 0, _finCategoryType: 'annual',
+  _finShowVoided: false, usersCache: {},
+  FIN_TYPE_LABEL: {annual: '年費'}, FIN_TYPE_CLASS: {annual: 'annual'},
+  _finRecName: (r) => r.memberRealName,
+  _finRecDisplayName: (r) => r.memberRealName,
+  _finPeriodLabel: () => '年費', _currentRole: () => 'admin', _esc: String,
+});
+frontContext.financeRecords = [2026, 2027, 2028].flatMap((year) => [
+  {id: 'early'+year, date: (year-1)+'-12-30', accountingDate: year+'-01-01',
+    createdAt: (year-1)+'-12-30T01:00:00Z', memberRealName: '同名'},
+  {id: 'other'+year, date: year+'-02-01', accountingDate: year+'-02-01',
+    createdAt: year+'-02-01T04:30:00Z', memberRealName: '其他'},
+  {id: 'prepaid'+year, date: (year-1)+'-12-01', accountingDate: year+'-01-01',
+    createdAt: {toMillis: () => Date.parse((year-1)+'-12-30T01:30:00Z')}, memberRealName: '同名'},
+].map((r) => ({...r, type: 'annual', amount: 2100})));
+const detailIds = (html) => Array.from(
+  html.matchAll(/openFinanceDetail\('([^']+)'\)/g), (match) => match[1],
+);
+for (const year of [2026, 2027, 2028]) {
+  frontContext._finYear = year;
+  for (const q of ['', '同名']) {
+    frontContext._finSearchQuery = q;
+    frontContext.renderFinance();
+    frontContext._renderFinCategory(q);
+    const expected = [...(q ? [] : ['other'+year]), 'prepaid'+year, 'early'+year];
+    assert.deepStrictEqual(detailIds(ui.financeContent.innerHTML), expected);
+    assert.deepStrictEqual(detailIds(ui.finCategoryContent.innerHTML), expected);
+  }
+}
 
 const records = [
   prepaid,
