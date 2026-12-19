@@ -2392,8 +2392,9 @@ function _renderProfileSheet(){
   var _primaryName = _realName || _displayName;
   var _profileUid = u.uid || u.userId || '';
   var _profileViolationSummary = _violationSummary(_profileUid);
-  var _profileExpiryReminder = _memberExpiryReminder(_fsM);
-  var _profileExpiryRaw = String(_fsM.membershipExpiry || _fsM.expireDate || '').trim();
+  var _profileMembership = _profileMembershipDisplay(_fsM, _profileUid);
+  var _profileExpiryReminder = _memberExpiryReminder(_fsM, null, _profileMembership);
+  var _profileExpiryRaw = _profileMembership.expiry;
   var _safeVal     = function(v){ return _esc(v).replace(/"/g,'&quot;'); };
 
   // ── 資訊卡 rows ────────────────────────────────────────────────────
@@ -2417,9 +2418,11 @@ function _renderProfileSheet(){
   var _rnPrompt = !_realName
     ? '<div style="margin:10px 20px 0;padding:10px 14px;background:rgba(184,92,74,0.07);border-radius:8px;font-size:12px;color:#8C4637;line-height:1.6">請補上正式姓名，供財務紀錄使用。</div>'
     : '';
-  var _expiryPrompt = _profileExpiryReminder
+  var _expiryPrompt = (_profileMembership.renewal
+    ? '<div class="sheetExpiryReminder">已完成 '+_profileMembership.renewal+' 年度續會，將於 '+_profileMembership.renewal+'/01/01 生效。</div>'
+    : '') + (_profileExpiryReminder
     ? '<div class="sheetExpiryReminder '+(_profileExpiryReminder.kind==='notice'?'':'warning')+'">'+_esc(_profileExpiryReminder.message)+'</div>'
-    : '';
+    : '');
 
   // ── 編輯區下拉選項 ─────────────────────────────────────────────────
   var _ntrpOpts = '<option value=""'+(String(_fsM.ntrp||'')===''?' selected':'')+'>— 未選擇 —</option>'+
@@ -4798,20 +4801,58 @@ function _mPic(m){
   return m.photoURL || m.lineAvatar || m.pictureUrl || '';
 }
 
-/* 會員本人到期提醒：只讀 members 的實際到期日，不從財務紀錄推算。 */
-function _memberExpiryReminder(member, nowDate){
+// 續會只影響本人顯示；登入與預約仍依指定日期的有效資格判斷。
+function _profileMembershipDate(nowDate){
+  if(typeof nowDate==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(nowDate))return nowDate;
+  var now=nowDate?new Date(nowDate):new Date();
+  if(isNaN(now.getTime()))return '';
+  var parts=Object.fromEntries(new Intl.DateTimeFormat('en-CA',{
+    timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'
+  }).formatToParts(now).map(function(part){return [part.type,part.value];}));
+  return parts.year+'-'+parts.month+'-'+parts.day;
+}
+
+function _profileMembershipDisplay(member, uid, nowDate){
+  var legacy=String(member.membershipExpiry||member.expireDate||'').trim().replace(/\//g,'-');
+  var dateKey=_profileMembershipDate(nowDate);
+  var year=Number(dateKey.slice(0,4));
+  var result={expiry:legacy,reminderExpiry:legacy,renewal:null};
+  if(!year||!uid||member.mergedInto||!['approved','active'].includes(member.status)||!membershipPeriodsLoaded)return result;
+  var current=_memberYearPeriods(uid,year);
+  var effective=_effectiveAnnualPeriod(current,dateKey)||current.filter(function(p){
+    return ['active','scheduled'].includes(p.status)&&p.startDate<=dateKey&&dateKey<=p.expiryDate;
+  }).sort(function(a,b){return b.expiryDate.localeCompare(a.expiryDate);})[0];
+  if(effective)result.expiry=result.reminderExpiry=effective.expiryDate;
+  if(_hasResignedBookingYear(current,dateKey))return result;
+  var nextYear=year+1;
+  var next=_effectiveAnnualPeriod(_memberYearPeriods(uid,nextYear).filter(function(p){
+    return ['active','scheduled'].includes(p.status)&&p.startDate===nextYear+'-01-01'
+      &&p.expiryDate===nextYear+'-12-31';
+  }),nextYear+'-01-01');
+  if(next){
+    result.renewal=nextYear;
+    result.expiry=next.expiryDate;
+    // 續會已接上年底資格才取消原警告；不要隱藏年底前的到期缺口。
+    if(result.reminderExpiry===year+'-12-31')result.reminderExpiry=next.expiryDate;
+  }
+  return result;
+}
+
+/* 會員本人到期提醒不從財務紀錄推算。 */
+function _memberExpiryReminder(member, nowDate, profileMembership){
   if(!member) return null;
   var status = String(member.status || '').toLowerCase();
   if(status !== 'approved' && status !== 'active') return null;
-  var raw = String(member.membershipExpiry || member.expireDate || '').trim().replace(/\//g,'-');
+  var raw = profileMembership ? profileMembership.reminderExpiry :
+    _profileMembershipDisplay(member,member.uid||member.userId,nowDate).reminderExpiry;
   var match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if(!match) return null;
   var expiry = new Date(Number(match[1]), Number(match[2])-1, Number(match[3]));
   if(expiry.getFullYear()!==Number(match[1]) || expiry.getMonth()!==Number(match[2])-1 || expiry.getDate()!==Number(match[3])) return null;
   expiry.setHours(0,0,0,0);
-  var today = nowDate ? new Date(nowDate) : new Date();
-  today.setHours(0,0,0,0);
-  var diff = Math.round((expiry-today)/86400000);
+  var dateKey=_profileMembershipDate(nowDate);
+  if(!dateKey)return null;
+  var diff = (Date.parse(raw)-Date.parse(dateKey))/86400000;
   if(diff >= 31) return null;
   var display = match[1]+'/'+match[2]+'/'+match[3];
   if(diff >= 8) return {kind:'notice', diff:diff, expiry:display,
@@ -5321,7 +5362,7 @@ function _annualRosterSummaryHtml(rows){
     +'<div class="annualRosterSummaryTitle"><div><strong>'+_annualRosterYear+' 年度會員名冊</strong><div style="font-size:11px;color:var(--color-text-muted);margin-top:3px">期間：'+_annualRosterYear+'/01/01－'+_annualRosterYear+'/12/31</div></div>'
     +(_annualRosterYear===_membershipUiYear()?'<span class="annualRosterPill">現行年度</span>':'')+'</div>'
     +(paymentDerived?'<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;background:#fff4dc;color:#8a681f;font-size:11px">'+paymentDerived+' 位已依有效年度繳費列入名冊；會員權限仍以年度資格生效日判斷。</div>':'')
-    +(unclassifiedAnnual?'<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;background:#fff4dc;color:#8a681f;font-size:11px">'+unclassifiedAnnual+' 位年費會員的子分類仍待人工確認。</div>':'')
+    +(unclassifiedAnnual?'<div style="margin:0 0 10px;padding:8px 10px;border-radius:8px;background:#fff4dc;color:#8a681f;font-size:11px">'+unclassifiedAnnual+' 位年費會員的子分類仍待人工確認。 <button type="button" class="btnSecondary" onclick="_openAnnualClassification()">前往確認</button></div>':'')
     +'<div class="annualRosterStats'+(supportsSenior?'':' three')+'">'
       +'<div class="annualRosterStat"><strong>'+stats.total+'</strong><span>總會員</span></div>'
       +'<div class="annualRosterStat"><strong>'+stats.annual+'</strong><span>'+(supportsSenior?'一般年費':'年費會員')+'</span></div>'
@@ -5346,6 +5387,87 @@ function _annualRosterStats(rows){
     monthly:official.filter(function(row){return row.membershipType==='monthly';}).length,
     senior:official.filter(function(row){return row.membershipType==='annual'&&row.membershipPlan==='annual_senior';}).length
   };
+}
+
+function _annualClassificationItems(year,rows){
+  return _annualRosterStats(rows).official.filter(function(row){
+    return row.membershipYear===year&&year>=2027&&row.membershipPlan==='annual_unclassified';
+  }).map(function(row){
+    var periods=row.periods.filter(function(p){
+      return p.id&&p.membershipType==='annual'&&!['revoked','cancelled','resigned'].includes(p.status);
+    });
+    var period=periods.length===1?periods[0]:null;
+    var records=period?_annualRosterPaymentRecords(row.memberUid,year).filter(function(r){
+      var links=[period.financialRecordId].concat(period.financialRecordIds||[]).filter(Boolean);
+      return r.id&&r.type==='annual'&&(!r.membershipPeriodId||r.membershipPeriodId===period.id)
+        &&(links.length?links.includes(r.id):r.membershipPeriodId===period.id);
+    }):[];
+    var target=usersCache[row.memberUid];
+    var me=currentUser&&(currentUser.uid||currentUser.userId);
+    var allowed=!!target&&(row.memberUid===me||_canManageMembershipYear(row.memberUid,target));
+    return {name:row.memberName,period:period,record:records.length===1?records[0]:null,allowed:allowed};
+  });
+}
+
+async function _saveAnnualClassification(item,plan){
+  if(!isAdminLike()||!item.allowed||!item.period||!item.record
+      ||!['annual_standard','annual_senior'].includes(plan))throw new Error('無法確認分類或對應的有效繳費紀錄');
+  var result=await _callBookingFunction('updateMembershipPeriodClassification',{
+    membershipPeriodId:item.period.id,financialRecordId:item.record.id,membershipPlan:plan,
+    reason:'年度名冊人工確認年費子分類',requestId:_newRenewalIdempotencyKey()
+  });
+  if(!result||!result.data||!result.data.ok)throw new Error('未確認分類已儲存，請重新載入');
+  var period=membershipPeriodsCache.find(function(p){return p.id===item.period.id;});
+  var record=financeRecords.find(function(r){return r.id===item.record.id;});
+  if(period){
+    period.membershipPlan=plan;
+    period.membershipPlanLabel=plan==='annual_senior'?'銀爸銀媽':'一般年費';
+  }
+  if(record)record.membershipPlan=plan;
+}
+
+function _openAnnualClassification(year){
+  if(!isAdminLike())return;
+  year=Number(year||_annualRosterYear);
+  var existing=document.getElementById('annualClassificationModal');
+  if(existing)existing.remove();
+  var rows=_buildAnnualRosterRows(year,membershipPeriodsCache,usersCache,null,membershipYearDecisionsCache);
+  var items=_annualClassificationItems(year,rows);
+  if(!items.length)return;
+  var modal=document.createElement('div');
+  modal.id='annualClassificationModal';
+  modal.style.cssText='position:fixed;inset:0;z-index:10022;background:rgba(0,0,0,.42);display:flex;align-items:flex-end;justify-content:center';
+  modal.innerHTML='<div role="dialog" aria-modal="true" aria-label="待確認年費分類" style="width:100%;max-width:680px;max-height:90vh;overflow:auto;background:var(--color-surface);border-radius:18px 18px 0 0;padding:18px 18px 28px">'
+    +'<div style="display:flex;align-items:center;justify-content:space-between"><strong>'+year+' 年待確認分類（'+items.length+'）</strong><button type="button" data-close aria-label="關閉">×</button></div>'
+    +items.map(function(item){
+      return '<section style="padding:12px 0;border-bottom:1px solid var(--color-border-soft)"><strong>'+_esc(item.name)+'</strong>'
+        +(item.allowed&&item.record?'<button type="button" class="btnSecondary" data-edit style="margin-left:10px">編輯</button>'
+          +'<div hidden data-editor><select class="formSelect" aria-label="年費子分類"><option value="">請選擇</option><option value="annual_standard">一般年費</option><option value="annual_senior">銀爸銀媽</option></select> <button type="button" class="btnSecondary" data-save>儲存</button></div>'
+          :'<div style="font-size:12px;color:var(--color-text-secondary)">'+(!item.allowed?'無權限編輯此會員':'找不到唯一對應的有效年費紀錄，請先核對財務資料')+'</div>')+'</section>';
+    }).join('')+'</div>';
+  modal.querySelector('[data-close]').onclick=function(){modal.remove();};
+  modal.addEventListener('click',function(event){if(event.target===modal)modal.remove();});
+  modal.querySelectorAll('section').forEach(function(section,i){
+    var edit=section.querySelector('[data-edit]');
+    if(!edit)return;
+    var editor=section.querySelector('[data-editor]');
+    var select=editor.querySelector('select');
+    var save=editor.querySelector('[data-save]');
+    edit.onclick=function(){editor.hidden=!editor.hidden;if(!editor.hidden)select.focus();};
+    save.onclick=async function(){
+      if(!select.value){showToast('請先選擇年費子分類');return;}
+      var buttons=Array.from(modal.querySelectorAll('[data-save]'));
+      buttons.forEach(function(button){button.disabled=true;});
+      try{
+        await _saveAnnualClassification(items[i],select.value);
+        renderManage();
+        if(modal.isConnected)_openAnnualClassification(year);
+        showToast('已更新財務與年度會員分類');
+      }catch(error){showToast(error.message||'分類更新失敗，請稍後再試');}
+      finally{buttons.forEach(function(button){button.disabled=false;});}
+    };
+  });
+  document.body.appendChild(modal);
 }
 
 function _matchesRosterPlan(row,filter){
@@ -6926,6 +7048,8 @@ function _scheduleMembershipBoundaryRefresh(){
   var next=new Date(now.getFullYear(),now.getMonth(),now.getDate()+1,0,0,1,0);
   _membershipBoundaryTimer=setTimeout(function(){
     _applyMembershipAccessUi();
+    var profile=document.getElementById('profileSheet');
+    if(profile&&profile.classList.contains('open'))_renderProfileSheet();
     _scheduleMembershipBoundaryRefresh();
   },Math.max(1000,next.getTime()-now.getTime()));
   if(!_membershipVisibilityBound){
@@ -12084,6 +12208,8 @@ function loadMembershipPeriods(){
       });
       membershipPeriodsLoaded=true;
       _applyMembershipAccessUi();
+      var profile=document.getElementById('profileSheet');
+      if(profile&&profile.classList.contains('open'))_renderProfileSheet();
       var manage=document.getElementById('screen-manage');
       if(manage&&manage.classList.contains('active')&&_manageTab==='members')renderManage();
     },function(e){
