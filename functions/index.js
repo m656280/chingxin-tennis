@@ -407,7 +407,7 @@ exports.getAnnualMemberRosterExport = onCall(
       periodItems, memberNames, taipeiDateString(), selection,
     );
     // 僅明確篩選無會籍的管理清單時，允許匯出已核對姓名的選取列。
-    if (selection && ['pending', 'not_joining', 'missing'].includes(statusFilter)) {
+    if (selection && ['pending', 'paid_unsynced', 'not_joining', 'missing'].includes(statusFilter)) {
       const withPeriod = new Set(rows.map((row) => row.selectionIndex));
       selection.forEach((selectionIndex, id) => {
         if (!withPeriod.has(selectionIndex) && memberNames[id]) {
@@ -5961,6 +5961,24 @@ exports.backfillMembershipPeriod = onCall(
         createdByUid: actorUid,
         createdByName: memberDisplayName(actor, actorUid),
       };
+      if (input.dryRun === true) {
+        const [periodsSnap, decisionsSnap] = await Promise.all([
+          transaction.get(bookingDb.collection('membershipPeriods')
+            .where('memberUid', '==', memberUid)),
+          transaction.get(bookingDb.collection('membershipYearDecisions')
+            .where('memberUid', '==', memberUid)),
+        ]);
+        if (!isEligibleMember(member) || suspectedDuplicate || sourceTypes.size !== 1 ||
+            periodsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year) ||
+            decisionsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year &&
+              doc.data().status === 'not_joining')) {
+          throw new HttpsError('failed-precondition', '預演資料有資格、重複繳費或年度決定衝突');
+        }
+        return {
+          ok: true, dryRun: true, membershipPeriodId: periodId, operationId,
+          period: {...period, createdAt: null},
+        };
+      }
       transaction.create(periodRef, period);
       transaction.create(operationRef, {
         action: 'membership_period_backfill',

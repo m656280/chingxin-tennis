@@ -4899,9 +4899,12 @@ function _adminExpiryReminderStatus(member,year,feeStatus){
   if(!_confirmedAnnualRenewal(_memberYearPeriods(uid,nextYear),nextYear))return feeStatus;
   if(expiry===year+'-12-31')return null;
   return Object.assign({},feeStatus,{
-    renewalYear:nextYear,
-    statusLabel:feeStatus.statusLabel+'｜'+nextYear+' 年度已續會（'+nextYear+'/01/01 生效）'
+    renewalYear:nextYear
   });
+}
+function _expiryRenewalLine(feeStatus){
+  return feeStatus.renewalYear ? '<div style="font-size:11px;color:var(--color-text-secondary);margin-top:4px;overflow-wrap:anywhere">'
+    +feeStatus.renewalYear+' 年度已續會（'+feeStatus.renewalYear+'/01/01 生效）</div>' : '';
 }
 function _memberManagementPeriodState(m,nowDate){
   var uid=m.userId||m.uid||'';
@@ -5069,13 +5072,13 @@ function _monthlyExpiryReminderHtml(membershipYear,members,nowDate){
     var member=item.member;
     var feeStatus=item.feeStatus;
     var uid=member.userId||member.uid||'';
-    html+='<div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;gap:8px">'
+    html+='<div style="padding:4px 0"><div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px">'
       +'<span style="font-size:13px;color:var(--color-text-primary);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+_esc(member.realName||member.displayName||'未知')+'</span>'
       +'<div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;flex-shrink:0">'
         +'<span class="feeStatusBadge '+feeStatus.status+'">'+_esc(feeStatus.statusLabel)+'</span>'
         +'<button style="font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid rgba(184,92,74,0.55);background:transparent;color:#8C4637;cursor:pointer;white-space:nowrap" onclick="openFinanceFormForMember(\''+uid+'\')">建立繳費紀錄</button>'
         +(_canManageMembershipYear(uid,member)?'<button style="font-size:11px;padding:4px 10px;border-radius:6px;border:1px solid var(--color-border);background:transparent;color:var(--color-text-muted);cursor:pointer;white-space:nowrap" onclick="removeMember(\''+uid+'\','+Number(membershipYear)+')">離會</button>':'')
-      +'</div></div>';
+      +'</div></div>'+_expiryRenewalLine(feeStatus)+'</div>';
   });
   return html+'</div>';
 }
@@ -5261,10 +5264,15 @@ function _buildAnnualRosterRows(year,periods,members,nowDate,decisions){
               &&/^\d{4}-\d{2}-\d{2}$/.test(period.expiryDate||'')&&period.expiryDate>=priorEnd;
           });
       }
-      status=notJoining?'not_joining':(canRenew?'pending':'missing');
-      statusLabel=notJoining?'今年不加入':(canRenew?'待續會':'尚無年度紀錄');
+      status=notJoining?'not_joining':(Number(year)>=2027&&paymentRecords.length?'paid_unsynced':(canRenew?'pending':'missing'));
+      statusLabel={not_joining:'今年不加入',paid_unsynced:'已繳費、待同步',pending:'待續會',missing:'尚無年度紀錄'}[status];
     }else{
       statusLabel={qualified:'有效會員',scheduled:'已繳費・待生效',resigned:'年度離會',missing:'尚無年度紀錄'}[status]||'尚無年度紀錄';
+      if(status==='scheduled'&&rosterPeriods.some(function(p){return p.source==='membership_period_backfill';})
+          &&(periods||[]).some(function(p){
+            return p.memberUid===uid&&Number(p.membershipYear)===Number(year)-1
+              &&!['revoked','cancelled','resigned'].includes(p.status);
+          }))statusLabel='已續會・待生效';
     }
     var rosterDate=_membershipDateKey(rosterNow);
     var annualPeriod=_effectiveAnnualPeriod(rosterPeriods,Number(rosterDate.slice(0,4))>Number(year)
@@ -5569,7 +5577,7 @@ function _renderAnnualRosterSection(rows){
     +'<div class="annualRosterTools">'
       +'<input class="formInput" value="'+_esc(_memberSearch||'')+'" placeholder="搜尋會員姓名" oncompositionstart="this.dataset.composing=\'1\'" oncompositionend="this.dataset.composing=\'0\';_annualRosterSearchInput(this)" oninput="_annualRosterSearchInput(this)">'
       +'<select class="formSelect" onchange="_annualRosterPlanFilter=this.value;_annualRosterPage=1;_renderAnnualRosterTableOnly()">'+_annualRosterPlanOptionsHtml()+'</select>'
-      +'<select class="formSelect" onchange="_annualRosterStatusFilter=this.value;_annualRosterPage=1;_renderAnnualRosterTableOnly()"><option value="">全部資格狀態</option><option value="qualified"'+(_annualRosterStatusFilter==='qualified'?' selected':'')+'>正式會員</option><option value="scheduled"'+(_annualRosterStatusFilter==='scheduled'?' selected':'')+'>已繳待生效</option><option value="pending"'+(_annualRosterStatusFilter==='pending'?' selected':'')+'>待續會</option><option value="not_joining"'+(_annualRosterStatusFilter==='not_joining'?' selected':'')+'>今年不加入</option><option value="resigned"'+(_annualRosterStatusFilter==='resigned'?' selected':'')+'>年度離會</option><option value="missing"'+(_annualRosterStatusFilter==='missing'?' selected':'')+'>尚無年度紀錄</option></select>'
+      +'<select class="formSelect" onchange="_annualRosterStatusFilter=this.value;_annualRosterPage=1;_renderAnnualRosterTableOnly()"><option value="">全部資格狀態</option><option value="qualified"'+(_annualRosterStatusFilter==='qualified'?' selected':'')+'>正式會員</option><option value="scheduled"'+(_annualRosterStatusFilter==='scheduled'?' selected':'')+'>已繳待生效</option><option value="pending"'+(_annualRosterStatusFilter==='pending'?' selected':'')+'>待續會</option><option value="paid_unsynced"'+(_annualRosterStatusFilter==='paid_unsynced'?' selected':'')+'>已繳費、待同步</option><option value="not_joining"'+(_annualRosterStatusFilter==='not_joining'?' selected':'')+'>今年不加入</option><option value="resigned"'+(_annualRosterStatusFilter==='resigned'?' selected':'')+'>年度離會</option><option value="missing"'+(_annualRosterStatusFilter==='missing'?' selected':'')+'>尚無年度紀錄</option></select>'
     +'</div><div id="annualRosterTableWrap">'+_annualRosterTableHtml()+'</div>'
     +'<div class="annualRosterExport"><button type="button" onclick="exportMemberRosterPDF()">匯出名冊（PDF）</button><button type="button" onclick="exportMemberRosterExcel()">匯出名冊（Excel）</button></div>';
 }
@@ -5583,6 +5591,7 @@ function _renderAnnualMemberStats(rows){
       +'<div class="annualRosterStat"><strong>'+count('qualified')+'</strong><span>正式會員</span></div>'
       +'<div class="annualRosterStat"><strong>'+count('scheduled')+'</strong><span>已繳待生效</span></div>'
       +'<div class="annualRosterStat"><strong>'+count('pending')+'</strong><span>待續會</span></div>'
+      +(Number(_annualRosterYear)>=2027?'<button type="button" class="annualRosterStat action" onclick="_openAnnualRosterMissingDetails(\'paid_unsynced\')"><strong>'+count('paid_unsynced')+'</strong><span>已繳費、待同步</span></button>':'')
       +'<div class="annualRosterStat"><strong>'+count('not_joining')+'</strong><span>今年不加入</span></div>'
       +'<div class="annualRosterStat"><strong>'+count('resigned')+'</strong><span>年度離會</span></div>'
       +'<button type="button" class="annualRosterStat action" onclick="_openAnnualRosterMissingDetails()" aria-label="查看尚無年度紀錄明細"><strong>'+missingCount+'</strong><span>尚無年度紀錄</span></button>'
@@ -5672,11 +5681,14 @@ function _inspectAnnualRosterMissingRecord(memberUid,recordId){
   _openAnnualRosterMember(memberUid);
 }
 
-function _openAnnualRosterMissingDetails(){
+function _openAnnualRosterMissingDetails(status){
   _closeAnnualRosterMissingDetails();
   var year=Number(_annualRosterYear);
   var rows=_buildAnnualRosterRows(year,membershipPeriodsCache,usersCache,null,membershipYearDecisionsCache);
-  var details=_annualRosterMissingDetails(rows,year,membershipPeriodsCache);
+  var syncing=status==='paid_unsynced';
+  var details=_annualRosterMissingDetails(syncing?rows.filter(function(row){return row.status==='paid_unsynced';}).map(function(row){
+    return Object.assign({},row,{status:'missing'});
+  }):rows,year,membershipPeriodsCache);
   var anomalies=details.filter(function(item){return item.isAnomaly;});
   var excluded=details.filter(function(item){return !item.isAnomaly;});
   function detailsHtml(items){return items.map(function(item){
@@ -5708,7 +5720,7 @@ function _openAnnualRosterMissingDetails(){
   modal.id='annualRosterMissingDetailsModal';
   modal.style.cssText='position:fixed;inset:0;z-index:10022;background:rgba(0,0,0,.42);display:flex;align-items:flex-end;justify-content:center';
   modal.innerHTML='<div style="width:100%;max-width:680px;max-height:90vh;overflow:auto;background:var(--color-surface);border-radius:18px 18px 0 0;padding:18px 18px 28px">'
-    +'<div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><div><strong style="font-family:var(--font-display);font-size:20px">尚無年度紀錄（'+anomalies.length+'）</strong><div style="margin-top:3px;font-size:12px;color:var(--color-text-muted)">'+year+' 年｜已排除歷史／其他年度 '+excluded.length+' 筆</div></div><button type="button" onclick="_closeAnnualRosterMissingDetails()" style="border:0;background:none;font-size:26px;color:var(--color-text-muted)">×</button></div>'
+    +'<div style="display:flex;align-items:center;justify-content:space-between;gap:12px"><div><strong style="font-family:var(--font-display);font-size:20px">'+(syncing?'已繳費、待同步':'尚無年度紀錄')+'（'+anomalies.length+'）</strong><div style="margin-top:3px;font-size:12px;color:var(--color-text-muted)">'+year+' 年｜已排除歷史／其他年度 '+excluded.length+' 筆</div></div><button type="button" onclick="_closeAnnualRosterMissingDetails()" style="border:0;background:none;font-size:26px;color:var(--color-text-muted)">×</button></div>'
     +'<div style="margin-top:8px">'+body+'</div></div>';
   modal.addEventListener('click',function(event){if(event.target===modal)_closeAnnualRosterMissingDetails();});
   document.body.appendChild(modal);
@@ -5759,6 +5771,8 @@ function _renderMembersTab(el){
   // ── Admin-only: selected-year renewal summary + resigned / blocked ──
   if(adminLike){
     var renewalRows=annualRows.filter(function(row){return row.status==='pending';});
+    var pendingSync=annualRows.filter(function(row){return row.status==='paid_unsynced';}).length;
+    if(pendingSync)html+='<button type="button" class="btnSecondary" style="margin-bottom:14px" onclick="_openAnnualRosterMissingDetails(\'paid_unsynced\')">'+_annualRosterYear+' 已繳費、待同步（'+pendingSync+'）</button>';
     if(renewalRows.length){
       html += '<div style="background:rgba(231,76,60,0.06);border:1px solid rgba(231,76,60,0.22);border-radius:10px;padding:10px 12px;margin-bottom:14px">';
       html += '<div style="font-size:11px;font-weight:600;letter-spacing:0.07em;color:#c0392b;margin-bottom:8px">'+_annualRosterYear+' 待續會（'+renewalRows.length+'）</div>';
@@ -5905,7 +5919,7 @@ function _renderMembersTab(el){
           _annualRosterPlanOptionsHtml('全部年度分類')+
         '</select>'+
         '<select style="flex:1;min-width:0;padding:6px 8px;border-radius:8px;border:1px solid var(--color-border);background:var(--color-surface);color:var(--color-text-primary);font-size:12px" onchange="_annualRosterStatusFilter=this.value;_renderMemberListInTab()">'+
-          '<option value="">全部資格狀態</option><option value="qualified"'+(_annualRosterStatusFilter==='qualified'?' selected':'')+'>正式會員</option><option value="scheduled"'+(_annualRosterStatusFilter==='scheduled'?' selected':'')+'>已繳待生效</option><option value="pending"'+(_annualRosterStatusFilter==='pending'?' selected':'')+'>待續會</option><option value="not_joining"'+(_annualRosterStatusFilter==='not_joining'?' selected':'')+'>今年不加入</option><option value="resigned"'+(_annualRosterStatusFilter==='resigned'?' selected':'')+'>年度離會</option><option value="missing"'+(_annualRosterStatusFilter==='missing'?' selected':'')+'>尚無年度紀錄</option>'+
+          '<option value="">全部資格狀態</option><option value="qualified"'+(_annualRosterStatusFilter==='qualified'?' selected':'')+'>正式會員</option><option value="scheduled"'+(_annualRosterStatusFilter==='scheduled'?' selected':'')+'>已繳待生效</option><option value="pending"'+(_annualRosterStatusFilter==='pending'?' selected':'')+'>待續會</option><option value="paid_unsynced"'+(_annualRosterStatusFilter==='paid_unsynced'?' selected':'')+'>已繳費、待同步</option><option value="not_joining"'+(_annualRosterStatusFilter==='not_joining'?' selected':'')+'>今年不加入</option><option value="resigned"'+(_annualRosterStatusFilter==='resigned'?' selected':'')+'>年度離會</option><option value="missing"'+(_annualRosterStatusFilter==='missing'?' selected':'')+'>尚無年度紀錄</option>'+
         '</select>'+
       '</div>':'')+
 
@@ -6167,7 +6181,7 @@ function _renderMemberListInTab(){
     if(selectedYearFeeStatus)selectedYearFeeStatus=_adminExpiryReminderStatus(m,Number(_annualRosterYear),selectedYearFeeStatus);
     var monthlyExpiryHtml=selectedYearFeeStatus&&selectedYearFeeStatus.typeLabel==='月費會員'
       &&(selectedYearFeeStatus.status==='expiring'||selectedYearFeeStatus.status==='overdue')
-      ?'<br><span class="feeStatusBadge '+selectedYearFeeStatus.status+'">'+_esc(selectedYearFeeStatus.statusLabel)+'</span>':'';
+      ?'<br><span class="feeStatusBadge '+selectedYearFeeStatus.status+'">'+_esc(selectedYearFeeStatus.statusLabel)+'</span>'+_expiryRenewalLine(selectedYearFeeStatus):'';
     var annualQualificationHtml=adminLike?'<div style="margin-top:5px;font-size:11px;line-height:1.7;color:'+annualStatusColor+'">'+
       _annualRosterYear+'｜'+_esc(annualRow.statusLabel)+
       (annualRow.membershipPlan?'<br>'+_esc(annualRow.membershipPlanLabel)+(annualRow.expiryDate?'｜有效至 '+_esc(annualRow.expiryDate):''):'')+
@@ -10989,6 +11003,16 @@ function submitEditFinanceRecord(type, member, date, amount, note, membershipYea
   }
   var _wasVoid = false; // no longer reactivate-on-edit
   var _accountingDate2 = (document.getElementById('finFormAccountingDate')||{}).value || date;
+  var originalMember=_origRec&&(_origRec.memberId||_origRec.memberUid)||'';
+  var originalYear=_origRec?_financeRecordMembershipYear(_origRec):0;
+  var targetYear=_msType2==='annual'?Number(_mYear2):Number(_accountingDate2.slice(0,4));
+  // 財務單獨更新無法同步年度資格；不允許用編輯途徑重指定已歸戶的次年度會費。
+  if(_origRec&&((originalMember&&['annual','monthly'].includes(_origRec.type)&&originalYear>=2027)
+      ||(member&&_msType2&&targetYear>=2027))
+      &&(originalMember!==(member||'')||_origRec.type!==type||originalYear!==targetYear)){
+    showToast('不可在財務編輯中變更年度會費的會員、年度或類型，請使用年度會籍補建或續會流程。');
+    return;
+  }
   var _membershipStart2 = _msType2==='annual'&&_mYear2
     ?String(_mYear2)+'-01-01':_accountingDate2;
   var _activateMembership2 = !_msType2 || _membershipStart2<=formatDate(today);

@@ -159,8 +159,8 @@ assert.strictEqual(rows2027.find((row) => row.memberUid === 'annualA').membershi
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'annualA').status, 'scheduled');
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'renewalA').statusLabel, '已繳費・待生效');
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'renewalA').membershipOrigin, 'renewal');
-assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').statusLabel, '尚無年度紀錄');
-assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').status, 'missing');
+assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').statusLabel, '已繳費、待同步');
+assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').status, 'paid_unsynced');
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').hasPaymentWithoutPeriod, true);
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').paymentRecordCount, 1);
 assert.strictEqual(rows2027.find((row) => row.memberUid === 'missingA').paymentDerived, false);
@@ -313,8 +313,8 @@ context.financeRecords.pop();
 
 const rows2027Active = context._buildAnnualRosterRows(2027, periods, members, '2027-01-01');
 assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'annualA').status, 'qualified');
-assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'missingA').status, 'missing');
-assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'missingA').statusLabel, '尚無年度紀錄');
+assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'missingA').status, 'paid_unsynced');
+assert.strictEqual(rows2027Active.find((row) => row.memberUid === 'missingA').statusLabel, '已繳費、待同步');
 const rows2028Scheduled = context._buildAnnualRosterRows(2028, periods, members, '2027-12-31');
 assert.strictEqual(rows2028Scheduled.find((row) => row.memberUid === 'annualA').status, 'scheduled');
 const rows2028Active = context._buildAnnualRosterRows(2028, periods, members, '2028-01-01');

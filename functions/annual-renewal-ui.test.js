@@ -26,6 +26,7 @@ vm.runInNewContext([
     '_memberYearPeriods','_effectiveAnnualPeriod','_hasResignedBookingYear','_membershipDateKey',
     '_confirmedAnnualRenewal','_adminExpiryReminderStatus','_financeYearFeeStatus','_calcMemberFeeStatus',
     '_memberManagementPeriodState','_mPic','getExpiringMembers','_monthlyExpiryReminderItems',
+    '_monthlyExpiryReminderHtml','_expiryRenewalLine','_esc',
     '_membershipUiYear','_frontendMembershipAccess','_canManageMembershipYear','_annualRosterStatus',
     '_annualRosterPaymentRecords','_memberExistedByYear','_buildAnnualRosterRows','_annualRosterStats',
     '_annualRosterSummaryHtml','_annualClassificationItems','_saveAnnualClassification']
@@ -81,7 +82,9 @@ for (const year of [2026,2027,2028]) {
     const [gap]=ctx.getExpiringMembers([member],year,date);
     assert.equal(gap.renewalYear,year+1);
     assert.equal(gap.status,'overdue');
-    assert.match(ctx._monthlyExpiryReminderItems(year,[member],date)[0].feeStatus.statusLabel,/年度已續會/);
+    const markup=ctx._monthlyExpiryReminderHtml(year,[member],date);
+    assert.match(markup,/已到期 3 天<\/span>/);
+    assert.match(markup,/離會<\/button><\/div><\/div><div[^>]*>\d{4} 年度已續會/);
   }
   for(const invalid of [{status:'revoked'},{status:'resigned'},{status:'cancelled'},{startDate:(year+1)+'-02-01'}]){
     ctx.membershipPeriodsCache=[current,{...prepaid,...invalid}];
@@ -110,7 +113,30 @@ async function test(){
     write('members',{id:'admin',role:'admin',status:'approved'}),
     write('membershipPeriods',old),write('membershipPeriods',next),
     write('financialRecords',finance),write('financialRecords',pastFinance)]);
+  // The legacy backfill accepts 2026/2027 only. Preview a separate 2027 fixture.
+  await write('members',{...member,id:'preview-member',membershipType:'annual'});
+  const previewFinance={...finance,id:'preview-finance',memberId:'preview-member',
+    accountingDate:'2027-01-01',membershipExpiry:'2027/12/31'};
+  await write('financialRecords',previewFinance);
+  const preview=await functions.backfillMembershipPeriod.run({auth:{uid:'admin'},data:{
+    financialRecordId:'preview-finance',membershipPlan:'annual_unclassified',dryRun:true
+  }});
+  assert(preview.dryRun);
+  assert.equal(preview.period.startDate,'2027-01-01');
+  assert.equal(preview.period.expiryDate,'2027-12-31');
+  assert.deepEqual(preview.period.financialRecordIds,['preview-finance']);
+  assert.equal(await read('membershipPeriods',preview.membershipPeriodId),undefined);
+  assert.equal(await read('membershipPeriodOperations',preview.operationId),undefined);
+  assert.deepEqual(await read('financialRecords','preview-finance'),previewFinance);
   const rows=()=>ctx._buildAnnualRosterRows(2027,ctx.membershipPeriodsCache,ctx.usersCache,'2026-12-31');
+  ctx.membershipPeriodsCache=[old];
+  assert.equal(rows()[0].status,'paid_unsynced');
+  assert.equal(ctx._annualRosterStats(rows()).total,0);
+  assert.equal(ctx._frontendMembershipAccess(member,[old],'2027-01-01',true).allowed,false);
+  ctx.membershipPeriodsCache=[old,{...next,source:'membership_period_backfill'}];
+  assert.equal(rows()[0].statusLabel,'已續會・待生效');
+  assert.equal(ctx._annualRosterStats(rows()).total,1);
+  ctx.membershipPeriodsCache=[old,next];
   assert.match(ctx._annualRosterSummaryHtml(rows()),/前往確認/);
   const [item]=ctx._annualClassificationItems(2027,rows());
   assert.equal(item.name,'測試會員');

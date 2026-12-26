@@ -41,6 +41,7 @@ vm.runInContext([
   extractFunction('_effectiveAnnualPeriod'),
   extractFunction('_confirmedAnnualRenewal'),
   extractFunction('_adminExpiryReminderStatus'),
+  extractFunction('_expiryRenewalLine'),
   extractFunction('_memberManagementPeriodState'),
   extractFunction('_financeRecordMembershipYear'),
   extractFunction('_calcMemberFeeStatus'),
