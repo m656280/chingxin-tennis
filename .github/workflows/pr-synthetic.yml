@@ -1,0 +1,27 @@
+name: Offline safety checks
+
+on:
+  pull_request:
+    branches: [stable-lucky-7, main]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check source and synthetic cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check functions/index.js
+          node --check lineauth/index.js
+          node functions/booking-holiday-service.test.js
+          node functions/booking-owner-special-conflict.test.js
+          node functions/member-duplicate-detection.test.js
