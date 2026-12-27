@@ -28,31 +28,27 @@
     }
   ],
   "hosting": {
-    "public": ".",
+    "public": ".hosting-build",
     "ignore": [
-      "firebase.json",
       "**/.*",
-      "**/.*/**",
-      ".git/**",
-      "**/node_modules/**",
-      "functions/**",
-      "src/**",
-      "dist/**",
-      "_legacy/**",
-      "*.md",
-      "*.ts",
-      "*.tsx",
-      "tsconfig*",
-      "vite.config*",
-      "package*.json"
+      "**/node_modules/**"
     ],
     "headers": [
       {
-        "source": "**/*.@(js|css|html)",
+        "source": "/",
         "headers": [
           {
             "key": "Cache-Control",
-            "value": "no-cache"
+            "value": "no-cache, max-age=0, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "**/!(*.png)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, max-age=0, must-revalidate"
           }
         ]
       },
@@ -88,6 +84,10 @@
         "source": "**",
         "destination": "/index.html"
       }
+    ],
+    "site": "chingxin-tennis",
+    "predeploy": [
+      "node tools/hosting.cjs verify"
     ]
   }
 }

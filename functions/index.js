@@ -267,13 +267,17 @@ async function resolveMemberIdentity(authUid, read) {
   };
 }
 
-async function getAuthenticatedMember(request, read) {
+async function getAuthenticatedMember(request, read, reapplying = false) {
   if (!request.auth || !request.auth.uid) {
     throw new HttpsError('unauthenticated', '請重新登入 LINE 後再試');
   }
   const identity = await resolveMemberIdentity(request.auth.uid, read);
   if (!identity.memberSnap.exists) {
     throw new HttpsError('permission-denied', '找不到操作者會員資料');
+  }
+  if (!reapplying && ['admin', 'owner'].includes(identity.member.role) &&
+      (!['active', 'approved'].includes(identity.member.status) || identity.member.mergedInto)) {
+    throw new HttpsError('permission-denied', '管理帳號目前未核准或已停用');
   }
   return identity;
 }
@@ -336,12 +340,16 @@ function buildAnnualRosterExportRows(periodItems, memberNames, today, selection)
       cleanString(second.expiryDate, 20)
         .localeCompare(cleanString(first.expiryDate, 20)));
     const year = Number(sorted[0].membershipYear);
-    const date = year < Number(today.slice(0, 4)) ? year + '-12-31' : today;
+    const date = year < Number(today.slice(0, 4)) ? year + '-12-31' :
+      year > Number(today.slice(0, 4)) ? year + '-01-01' : today;
     const representative = sorted.find((p) => p.status !== 'resigned' &&
       (p.membershipType === 'annual' || (!p.membershipType &&
         /^annual_/.test(p.membershipPlan))) &&
       p.startDate <= date && date <= p.expiryDate) || sorted[0];
-    const expiryDate = cleanString(representative.expiryDate, 20);
+    const rawExpiry = cleanString(representative.expiryDate, 20);
+    const expiryDate = year === 2026 && (representative.membershipType === 'monthly' ||
+      representative.membershipPlan === 'monthly') && rawExpiry > '2026-12-31' ?
+      '2026-12-31' : rawExpiry;
     const status = annualRosterExportStatus(periods, today);
     return {
       ...(selection ? {selectionIndex: selection.get(memberUid)} : {}),
@@ -352,7 +360,7 @@ function buildAnnualRosterExportRows(periodItems, memberNames, today, selection)
       expiryDate,
       status,
       statusLabel: ({
-        qualified: '有效會員',
+        qualified: '年度有會籍紀錄',
         scheduled: '已繳費・待生效',
         resigned: '年度離會',
         missing: '尚無年度紀錄',
@@ -428,21 +436,101 @@ exports.requestMemberReapproval = onCall(
     if (!request.auth || !request.auth.uid) {
       throw new HttpsError('unauthenticated', '請重新登入 LINE 後再試');
     }
-    await bookingDb.runTransaction(async (transaction) => {
-      const identity = await getAuthenticatedMember(
-        request, (ref) => transaction.get(ref),
-      );
-      const status = cleanString(identity.member.status, 30);
-      if (!['deleted', 'removed', 'expired', 'inactive'].includes(status)) {
-        throw new HttpsError('failed-precondition', '目前狀態無法重新申請');
+    const input = request.data || {};
+    const action = input.action || 'apply';
+    const conflict = () => {
+      throw new HttpsError('failed-precondition', '年度、身分或會籍已變更，請重新登入核對');
+    };
+    return bookingDb.runTransaction(async (tx) => {
+      const year = currentTaipeiYear();
+      const review = ['approve', 'reject', 'reopen', 'reconsider'].includes(action);
+      const reconsider = ['reopen', 'reconsider'].includes(action);
+      const actor = await getAuthenticatedMember(request, ref => tx.get(ref), !review);
+      let identity = actor;
+      if (review) {
+        if (!ADMIN_ROLES.has(actor.member.role) || !isEligibleMember(actor.member)) {
+          throw new HttpsError('permission-denied', '僅管理員可審核');
+        }
+        const ref = bookingDb.collection('members').doc(input.uid);
+        const snap = await tx.get(ref);
+        const app = snap.get('returnApplication');
+        if (!app || app.state !== (reconsider ? 'rejected' : 'pending') || app.id !== input.id || app.year !== input.year) conflict();
+        identity = await resolveMemberIdentity(app.authUid, ref => tx.get(ref));
+        if (identity.memberUid !== input.uid || identity.member.status !== app.accountStatus) conflict();
+        assertMembershipManager(actor.memberUid, actor.member, input.uid, identity.member);
+      } else if (!['apply', 'check'].includes(action)) conflict();
+      const {member: m, memberRef: ref, memberUid: uid, authUid, link} = identity;
+      const app = m.returnApplication;
+      const active = ['active', 'approved'].includes(m.status);
+      const stale = app && ['rejected', 'pending'].includes(app.state) && app.year < year;
+      if (m.mergedInto || m.role !== 'member' || (link && link.status !== 'active') ||
+          (m.memberSource === 'manual' && !link) ||
+          !(active || ['deleted', 'removed', 'expired', 'inactive'].includes(m.status) ||
+          (m.status === 'pending' && (review || stale)) || (m.status === 'rejected' && (reconsider || stale)))) conflict();
+      if (link) {
+        const claim = (await tx.get(bookingDb.collection('memberIdentityClaims').doc(uid))).data();
+        if (!claim || claim.memberUid !== uid || claim.status !== 'active' || claim.lineUid !== authUid) conflict();
       }
-      transaction.update(identity.memberRef, {
-        status: 'pending',
-        reappliedAt: SERVER_TS(),
-        updatedAt: SERVER_TS(),
-      });
+      if (action === 'reject') {
+        tx.update(ref, {returnApplication: {...app, state: 'rejected', accountStatus: active ? m.status : 'rejected', reviewedBy: actor.memberUid,
+          reviewedAt: SERVER_TS()}, ...(!active ? {status: 'rejected'} : {})});
+        return {ok: true};
+      }
+      if ((review || input.year != null) && input.year !== year) conflict();
+      if (!review && app && app.year === year) {
+        if (action === 'check') return {offer: false};
+        conflict();
+      }
+      const rows = async (collection, field = 'memberUid') =>
+        (await tx.get(bookingDb.collection(collection).where(field, '==', uid))).docs.map(d => d.data());
+      const periods = await rows('membershipPeriods');
+      const prior = periods.some(p => Number(p.membershipYear) < year &&
+        ['resigned', 'expired', 'active', 'scheduled'].includes(p.status) &&
+        ['monthly', 'annual'].includes(p.membershipType));
+      const date = m.deletedAt && m.deletedAt.toDate ? m.deletedAt.toDate() : new Date(m.deletedAt || NaN);
+      const exit = Number.isFinite(date.getTime()) && (m.status === 'deleted' || m.legacyResignationPreserved)
+        ? Number(taipeiDateString(date).slice(0, 4)) : 0;
+      if (!prior && !exit && !active && !review && action === 'apply' && !periods.length && !stale) {
+        tx.update(ref, {status: 'pending', approved: false, reappliedAt: SERVER_TS(),
+          ...(m.status === 'deleted' ? {legacyResignationPreserved: true} : {}), updatedAt: SERVER_TS()});
+        return {ok: true};
+      }
+      const unavailable = () => action === 'check' ? {offer: false} : conflict();
+      if ((!prior && !exit) || exit >= year || year < 2027 ||
+          periods.some(p => Number(p.membershipYear) === year ||
+          (!['cancelled', 'resigned', 'revoked'].includes(p.status) && p.expiryDate >= year + '-01-01'))) {
+        return unavailable();
+      }
+      const decisions = await rows('membershipYearDecisions');
+      if (decisions.some(d => Number(d.membershipYear) === year && d.status === 'not_joining')) return unavailable();
+      for (const field of ['memberId', 'memberUid']) {
+        if ((await rows('financialRecords', field)).some(r =>
+          ['annual', 'monthly'].includes(r.type) && (r.status || 'active') === 'active' &&
+          (!financialRecordMembershipYear(r) || financialRecordMembershipYear(r) === year))) return unavailable();
+      }
+      if (action === 'check') return {offer: true, year};
+      if (input.year !== year || currentTaipeiYear() !== year) conflict();
+      if (action === 'reopen') {
+        tx.update(ref, {returnApplication: {...app, state: 'pending', id: crypto.randomUUID(),
+          accountStatus: active ? m.status : 'pending', reopenedBy: actor.memberUid, reopenedAt: SERVER_TS()},
+          ...(!active ? {status: 'pending'} : {})});
+      } else if (review) {
+        tx.update(ref, {
+          ...(!active ? {status: 'approved', approved: true, approvedBy: actor.memberUid, approvedAt: SERVER_TS()} : {}),
+          returnApplication: {...app, state: 'approved', reviewedBy: actor.memberUid, reviewedAt: SERVER_TS()},
+          ['returnYears.' + year]: app.id, updatedAt: SERVER_TS(),
+        });
+      } else {
+        tx.update(ref, {
+          ...(!active ? {status: 'pending', approved: false} : {}),
+          ...(m.status === 'deleted' ? {legacyResignationPreserved: true} : {}),
+          returnApplication: {id: crypto.randomUUID(), year, authUid, state: 'pending',
+            accountStatus: active ? m.status : 'pending', submittedAt: SERVER_TS()},
+          reappliedAt: SERVER_TS(), updatedAt: SERVER_TS(),
+        });
+      }
+      return {ok: true, year};
     });
-    return {ok: true};
   },
 );
 
@@ -456,7 +544,7 @@ function isEligibleMember(member) {
   if (['deleted', 'merged', 'blocked', 'resigned', 'rejected', 'pending']
     .includes(member.status || '') || member.mergedInto) return false;
   if (ADMIN_ROLES.has(member.role || '')) {
-    return true;
+    return ['active', 'approved'].includes(member.status);
   }
   return member.status === 'active' ||
     member.status === 'approved' ||
@@ -520,7 +608,12 @@ function evaluateMembershipAccess(member, date, periods, options) {
   if (options.allowAdminOverride !== false && ADMIN_ROLES.has(role)) {
     return {allowed: true, reason: '', source: 'admin_override', expiry: ''};
   }
-  const validPeriods = (periods || []).filter((period) => {
+  // The legacy cap applies to the qualification year, never the payment date.
+  const validPeriods = (periods || []).map((p) =>
+    (p.membershipType === 'monthly' || p.membershipPlan === 'monthly') &&
+    Number(p.membershipYear || String(p.startDate).slice(0, 4)) === 2026 &&
+    /^\d{4}-\d{2}-\d{2}$/.test(p.expiryDate) && p.expiryDate > '2026-12-31' ?
+      {...p, expiryDate: '2026-12-31'} : p).filter((period) => {
     const status = period.status || '';
     return !['revoked', 'resigned', 'cancelled'].includes(status) &&
       /^\d{4}-\d{2}-\d{2}$/.test(period.startDate || '') &&
@@ -539,6 +632,8 @@ function evaluateMembershipAccess(member, date, periods, options) {
     return {
       allowed: true, reason: '', source: 'membership_period',
       expiry: validPeriods[0].expiryDate,
+      membershipType: validPeriods[0].membershipType ||
+        (/^annual_/.test(validPeriods[0].membershipPlan) ? 'annual' : 'monthly'),
     };
   }
   // Compatibility is deliberately limited to 2026. A members cache value
@@ -1210,7 +1305,7 @@ exports.setBookingHolidayOverride = onCall(
     const identity = await getAuthenticatedMember(request);
     const actorUid = identity.memberUid;
     const actor = identity.member;
-    if (actor.role !== 'owner') {
+    if (actor.role !== 'owner' || !isEligibleMember(actor)) {
       throw new HttpsError('permission-denied', '僅 Owner 可調整特殊假日');
     }
     const date = cleanString(request.data && request.data.date, 10);
@@ -2718,7 +2813,7 @@ exports.approveBookingExtensionRequest = onCall(
     const identity = await getAuthenticatedMember(request);
     const actorUid = identity.memberUid;
     const actor = identity.member;
-    if (!ADMIN_ROLES.has(actor.role || '')) {
+    if (!isEligibleMember(actor) || !ADMIN_ROLES.has(actor.role || '')) {
       throw new HttpsError('permission-denied', '僅管理員可核准加時申請');
     }
     const actorName = memberDisplayName(actor, actorUid);
@@ -2940,7 +3035,7 @@ exports.rejectBookingExtensionRequest = onCall(
     const identity = await getAuthenticatedMember(request);
     const actorUid = identity.memberUid;
     const actor = identity.member;
-    if (!ADMIN_ROLES.has(actor.role || '')) {
+    if (!isEligibleMember(actor) || !ADMIN_ROLES.has(actor.role || '')) {
       throw new HttpsError('permission-denied', '僅管理員可拒絕加時申請');
     }
     const actorName = memberDisplayName(actor, actorUid);
@@ -3145,7 +3240,7 @@ exports.createBookingViolation = onCall(
       const summarySnap = await transaction.get(summaryRef);
       const actorCurrent = actorCurrentSnap.exists ?
         actorCurrentSnap.data() || {} : {};
-      if (!ADMIN_ROLES.has(actorCurrent.role || '')) {
+      if (!isEligibleMember(actorCurrent) || !ADMIN_ROLES.has(actorCurrent.role || '')) {
         throw new HttpsError('permission-denied', '僅管理員可執行違規記點操作');
       }
       if (!targetCurrentSnap.exists) {
@@ -3390,7 +3485,7 @@ exports.revokeBookingViolation = onCall(
       const summaryRef = violationSummaryRef(initial.memberUid);
       const summarySnap = await transaction.get(summaryRef);
       const actor = actorSnap.exists ? actorSnap.data() || {} : {};
-      if (!ADMIN_ROLES.has(actor.role || '')) {
+      if (!isEligibleMember(actor) || !ADMIN_ROLES.has(actor.role || '')) {
         throw new HttpsError('permission-denied', '僅管理員可撤銷違規記點');
       }
       if (!violationSnap.exists) throw new HttpsError('not-found', '找不到違規紀錄');
@@ -3464,7 +3559,7 @@ exports.deleteBookingViolation = onCall(
       const summaryRef = violationSummaryRef(initial.memberUid);
       const summarySnap = await transaction.get(summaryRef);
       const actor = actorSnap.exists ? actorSnap.data() || {} : {};
-      if (actor.role !== 'owner') {
+      if (actor.role !== 'owner' || !isEligibleMember(actor)) {
         throw new HttpsError('permission-denied', '僅開發者可永久刪除違規紀錄');
       }
       if (!violationSnap.exists) throw new HttpsError('not-found', '找不到違規紀錄');
@@ -3500,45 +3595,171 @@ exports.deleteBookingViolation = onCall(
   },
 );
 
-exports.restoreFinancialRecord = onCall({region: 'asia-east1'}, async (request) => {
-  const identity = await getAuthenticatedMember(request);
-  const actorUid = identity.memberUid;
-  const actor = identity.member;
-  if (actor.role !== 'owner') {
-    throw new HttpsError('permission-denied', '僅 Owner 可恢復財務紀錄');
-  }
-  const actorName = cleanString(
-    actor.realName || actor.name || actor.displayName,
-    100,
-  );
-  if (!actorName) {
-    throw new HttpsError('failed-precondition', '找不到 Owner 正式姓名');
-  }
+// Members receive only the ledger fields used by the read-only screen. Membership
+// references can be noncanonical, so a Rules lookup by deterministic ID is unsafe.
+exports.getMemberFinanceLedger = onCall({region: 'asia-east1'}, async (request) =>
+  bookingDb.runTransaction(async (tx) => {
+    const {memberUid, member} = await getAuthenticatedMember(request, (ref) => tx.get(ref));
+    if (!['approved', 'active'].includes(member.status) || member.mergedInto ||
+        !['member', 'coach', 'owner', 'admin'].includes(member.role || 'member')) {
+      throw new HttpsError('permission-denied', '帳號目前無法檢視財務');
+    }
+    const today = taipeiDateString();
+    let scope = 'all';
+    if (!ADMIN_ROLES.has(member.role)) {
+      const periods = await tx.get(bookingDb.collection('membershipPeriods')
+        .where('memberUid', '==', memberUid));
+      const current = periods.docs.map((p) => p.data()).filter((p) =>
+        String(p.membershipYear || String(p.startDate).slice(0, 4)) === today.slice(0, 4));
+      // A stale cache must not override a dated period or next year's prepayment.
+      const usable = current.filter((p) => ['active', 'scheduled'].includes(p.status) &&
+        isIsoDate(p.startDate) && isIsoDate(p.expiryDate));
+      const access = evaluateMembershipAccess(member, today, usable);
+      if (!access.allowed || (access.source === 'legacy_2026' &&
+          (current.length || !access.expiry.startsWith('2026-')))) {
+        throw new HttpsError('permission-denied', '目前沒有有效會籍，無法檢視財務');
+      }
+      const type = access.source === 'legacy_2026' ? member.membershipType : access.membershipType;
+      if (type !== 'annual') scope = 'monthly';
+    }
+    const ledger = bookingDb.collection('financialRecords');
+    const result = await tx.get(scope === 'all' ? ledger : ledger.where('type', '==', 'monthly'));
+    const fields = ['type', 'amount', 'status', 'date', 'accountingDate', 'year',
+      'memberId', 'memberNameSnapshot', 'memberRealName', 'memberDisplayName', 'note',
+      'membershipYear', 'membershipExpiry', 'periodMonths', 'billingYear', 'billingMonth',
+      'createdByName', 'updatedByName'];
+    // Never use client-selected years or payment dates in place of a posted accounting date.
+    const records = result.docs.filter((doc) => {
+      if (ADMIN_ROLES.has(member.role)) return true;
+      const row = doc.data();
+      const date = String(row.accountingDate || row.date || '').slice(0, 10);
+      const year = today.slice(0, 4);
+      return isIsoDate(date) && date.slice(0, 4) === year &&
+        (row.year == null || String(row.year) === year);
+    }).map((doc) => {
+      const data = doc.data();
+      const row = {id: doc.id};
+      for (const key of fields) {
+        if (['string', 'number'].includes(typeof data[key])) row[key] = data[key];
+      }
+      row.createdAt = data.createdAt?.toMillis?.() || 0;
+      return row;
+    }).filter((row) => ['annual', 'monthly', 'day_pass', 'donate', 'expense'].includes(row.type));
+    if (!ADMIN_ROLES.has(member.role) && today !== taipeiDateString()) {
+      throw new HttpsError('aborted', '台北日期已變更，請重新讀取財務');
+    }
+    return {scope, records, today, memberUid};
+  }, {readOnly: true}));
 
-  const recordId = cleanString(request.data && request.data.recordId, 200);
-  if (!recordId) {
-    throw new HttpsError('invalid-argument', '缺少財務紀錄 ID');
+// A legacy period can reference a receipt even when the receipt has no forward
+// link. Read the reference fields in the same transaction as the state change.
+async function changeReceiptState(request, action) {
+  const data = request.data || {};
+  const ids = action === 'merge' ? data.recordIds : [data.recordId];
+  if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+      (action === 'merge' && ids.length < 2) || new Set(ids).size !== ids.length ||
+      ids.some((id) => typeof id !== 'string' || !id || id.length > 200 || id.includes('/'))) {
+    throw new HttpsError('invalid-argument', '請核對財務紀錄 ID');
   }
-  const recordRef = bookingDb.collection('financialRecords').doc(recordId);
-  const recordSnap = await recordRef.get();
-  if (!recordSnap.exists) {
-    throw new HttpsError('not-found', '找不到財務紀錄');
-  }
-  if ((recordSnap.data().status || 'active') !== 'void') {
-    throw new HttpsError('failed-precondition', '只能恢復已作廢的財務紀錄');
-  }
-
-  const batch = bookingDb.batch();
-  batch.update(recordRef, {status: 'active'});
-  batch.set(bookingDb.collection('financialAuditLogs').doc(), {
-    recordId,
-    action: 'restore',
-    restoredByUid: actorUid,
-    restoredByName: actorName,
-    restoredAt: SERVER_TS(),
+  return bookingDb.runTransaction(async (tx) => {
+    const {memberUid, member, authUid} = await getAuthenticatedMember(request, (ref) => tx.get(ref));
+    if (!ADMIN_ROLES.has(member.role) || (['delete', 'restore'].includes(action) &&
+        member.role !== 'owner')) {
+      throw new HttpsError('permission-denied', '沒有此財務操作權限');
+    }
+    const name = memberDisplayName(member, memberUid);
+    const refs = ids.map((id) => bookingDb.collection('financialRecords').doc(id));
+    const snaps = await tx.getAll(...refs);
+    const rows = snaps.map((snap) => {
+      if (!snap.exists) throw new HttpsError('not-found', '找不到財務紀錄');
+      const row = snap.data();
+      const states = ['restore', 'delete'].includes(action) ? ['void'] :
+        action === 'merge' ? ['active'] : ['active', 'refund'];
+      if (!states.includes(row.status || 'active')) {
+        throw new HttpsError('failed-precondition', '紀錄狀態已變動，請重新整理');
+      }
+      return row;
+    });
+    const periods = await tx.get(bookingDb.collection('membershipPeriods').select(
+      'financialRecordId', 'financialRecordIds', 'sourcePayments', 'memberUid', 'membershipYear',
+    ));
+    const linked = rows.some((r) => r.membershipPeriodId || r.renewalOperationId ||
+      r.membershipPeriodIds?.length) || periods.docs.some((doc) => {
+      const p = doc.data();
+      return ids.includes(p.financialRecordId) ||
+        (p.financialRecordIds || []).some((id) => ids.includes(id)) ||
+        (p.sourcePayments || []).some((v) => ids.includes(v.financialRecordId)) ||
+        rows.some((r) => ['annual', 'monthly'].includes(r.type) &&
+          (r.memberId || r.memberUid) === p.memberUid &&
+          financialRecordMembershipYear(r) === Number(p.membershipYear));
+    });
+    if (linked) {
+      throw new HttpsError('failed-precondition', '收據涉及年度會籍，須先核對資格，未變更收據或會籍');
+    }
+    const first = rows[0];
+    if (action === 'restore' && first.voidReason === 'merge') {
+      throw new HttpsError('failed-precondition', '此收據已計入合併金額，請先核對合併紀錄');
+    }
+    if (action === 'merge' && (!first.memberId || !first.date ||
+        !(first.createdByUid || first.createdByName) || rows.some((r, index) =>
+          r.type !== 'monthly' || r.memberId !== first.memberId || r.date !== first.date ||
+          (r.createdByUid || r.createdByName) !== (first.createdByUid || first.createdByName) ||
+          financialRecordMembershipYear(r) !== financialRecordMembershipYear(first) ||
+          !Number.isInteger(first.billingMonth) || first.billingMonth < 1 ||
+          r.billingMonth !== first.billingMonth + index || r.billingMonth > 12 ||
+          !Number.isFinite(r.amount) || r.amount <= 0 || Number(r.periodMonths || 1) !== 1))) {
+      throw new HttpsError('failed-precondition', '會員、年度、期數或登記資料不一致，未合併');
+    }
+    if (action === 'restore' && ['annual', 'monthly'].includes(first.type) && first.memberId) {
+      const other = await tx.get(bookingDb.collection('financialRecords')
+        .where('memberId', '==', first.memberId));
+      if (other.docs.some((d) => d.id !== ids[0] && d.data().type === first.type &&
+          (d.data().status || 'active') === 'active' &&
+          financialRecordMembershipYear(d.data()) === financialRecordMembershipYear(first) &&
+          (first.type === 'annual' || !first.billingMonth || !d.data().billingMonth ||
+            (Number(d.data().billingMonth) < Number(first.billingMonth) + Number(first.periodMonths || 1) &&
+             Number(first.billingMonth) < Number(d.data().billingMonth) + Number(d.data().periodMonths || 1))))) {
+        throw new HttpsError('failed-precondition', '有相同年度或帳期的有效收據，未恢復');
+      }
+    }
+    const now = SERVER_TS();
+    const audit = {recordId: ids[0], recordIds: ids, action, actorUid: memberUid,
+      actorAuthUid: authUid, actorName: name, createdAt: now};
+    const total = rows.reduce((sum, row) => sum + Number(row.amount || 0), 0);
+    const updated = {updatedByUid: memberUid, updatedByName: name, updatedAt: now};
+    if (action === 'restore') {
+      tx.update(refs[0], {...updated, status: 'active'});
+      Object.assign(audit, {restoredByUid: memberUid, restoredByName: name, restoredAt: now});
+    } else if (action === 'delete') {
+      tx.delete(refs[0]);
+    } else {
+      if (action === 'merge') {
+        if (total !== data.expectedAmount) {
+          throw new HttpsError('failed-precondition', '收據金額已變動，請重新掃描');
+        }
+        tx.update(refs[0], {...updated, amount: total, periodMonths: rows.length});
+      }
+      for (const ref of refs.slice(action === 'merge' ? 1 : 0)) {
+        tx.update(ref, {...updated, status: 'void', voidedAt: now, voidedBy: name,
+          voidedByUid: memberUid, voidReason: action === 'merge' ? 'merge' :
+            data.voidReason === 'duplicate' ? 'duplicate' : 'manual',
+          voidNote: cleanString(data.voidNote, 500)});
+      }
+    }
+    tx.create(bookingDb.collection('financialAuditLogs').doc(), audit);
+    return {ok: true, recordId: ids[0]};
   });
-  await batch.commit();
-  return {ok: true, recordId};
+}
+
+exports.restoreFinancialRecord = onCall({region: 'asia-east1'}, (request) =>
+  changeReceiptState(request, 'restore'));
+
+exports.manageFinancialRecord = onCall({region: 'asia-east1'}, async (request) => {
+  const action = request.data?.action;
+  if (!['void', 'merge', 'delete'].includes(action)) {
+    throw new HttpsError('invalid-argument', '未指定合法財務操作');
+  }
+  return changeReceiptState(request, action);
 });
 
 function canonicalMergeValue(value) {
@@ -4342,7 +4563,7 @@ async function getIdentityAdminActor(request) {
 async function getOwnerMergeActor(request) {
   const identity = await getAuthenticatedMember(request);
   const actor = identity.member;
-  if (actor.role !== 'owner') {
+  if (actor.role !== 'owner' || !isEligibleMember(actor)) {
     throw new HttpsError('permission-denied', '僅 Owner 可執行會員合併');
   }
   return {
@@ -4561,6 +4782,127 @@ exports.rollbackMemberIdentityBinding = onCall(
     });
   },
 );
+
+// Owner-only archival for empty records. Do not route a manual pair through LINE binding.
+exports.reviewEmptyMember = onCall({region: 'asia-east1'}, async (request) => {
+  const {mode, action, sourceUid, targetUid = '', previewHash, confirmedSuffix} = request.data || {};
+  const merge = action === 'mergeManual';
+  const uidOK = (id) => typeof id === 'string' && /^[a-zA-Z0-9_-]{5,128}$/.test(id);
+  if (!['preview', 'commit'].includes(mode) || !uidOK(sourceUid) ||
+      (merge ? (!uidOK(targetUid) || targetUid.slice(-5) === sourceUid.slice(-5)) :
+        (action !== 'removeApplication' || targetUid !== ''))) {
+    throw new HttpsError('invalid-argument', '請重新選取帳號與操作');
+  }
+  const stop = () => { throw new HttpsError('failed-precondition',
+    '身分或紀錄不符合安全條件，請停止並人工核對'); };
+  const names = ['members', 'membershipPeriods', 'financialRecords'];
+  const [members, periods, finance] = names.map((k) => bookingDb.collection(k));
+  const op = bookingDb.collection('memberMergeOperations').doc();
+  const audit = bookingDb.collection('memberIdentityAuditLogs').doc();
+  return bookingDb.runTransaction(async (tx) => {
+    const actor = await getAuthenticatedMember(request, (ref) => tx.get(ref));
+    if (actor.member.role !== 'owner' || !isEligibleMember(actor.member) ||
+        [sourceUid, targetUid].includes(actor.memberUid)) {
+      throw new HttpsError('permission-denied', '僅核准的 Owner 可操作其他會員');
+    }
+    const get = (ref) => tx.get(ref);
+    const valid = (m) => m && m.role === 'member' &&
+      ['active', 'approved'].includes(m.status) && !m.mergedInto && !m.deletedAt;
+    const source = await get(members.doc(sourceUid));
+    const s = source.data();
+    if (!valid(s) || s.memberSource !== (merge ? 'manual' : 'line') ||
+        s.membershipType || s.membershipExpiry || s.expireDate || s.expirePaid ||
+        s.mergedFromUids?.length || s.legacyResignationPreserved ||
+        Object.keys(s.coachStudents || {}).length || (s.uid && s.uid !== sourceUid)) stop();
+    const label = cleanString(s.realName || s.displayName, 100);
+    if (!label || (merge && !s.realName)) stop();
+    if (s.realName) {
+      const same = await get(members.where('realName', '==', s.realName));
+      if (same.docs.some((d) => ![sourceUid, targetUid].includes(d.id) &&
+          !d.data().mergedInto && d.data().status !== 'removed')) stop();
+    }
+    const field = (base) => new admin.firestore.FieldPath(base, sourceUid);
+    const empty = async (q) => { if (!(await get(q.limit(1))).empty) stop(); };
+    const queries = [
+      ['financialRecords','memberId'], ['financialRecords','memberUid'],
+      ['membershipPeriods','memberUid'], ['membershipYearDecisions','memberUid'],
+      ['bookingViolations','memberUid'], ['notifications','uid'],
+      ['bookingExtensionRequests','requesterUid'], ['bookings','createdBy'],
+      ['bookings','coachId'], ['bookings','students','array-contains'],
+      ['bookings','players','array-contains'], ['duplicateMemberCandidates','manualMemberUid'],
+      ['duplicateMemberCandidates','lineMemberUid'],
+    ];
+    await Promise.all(queries.map(([k, f, comparison]) =>
+      empty(bookingDb.collection(k).where(f, comparison || '==', sourceUid))));
+    await empty(bookingDb.collection('bookings').where(field('attendance'), '!=', null));
+    await empty(members.where(field('coachStudents'), '!=', null));
+    if ((await get(bookingDb.collection('bookingViolationSummaries').doc(sourceUid))).exists) stop();
+    const target = merge ? await get(members.doc(targetUid)) : null;
+    const t = target?.data();
+    const keep = [];
+    if (merge && (!valid(t) || t.memberSource !== 'manual' ||
+        (t.uid && t.uid !== targetUid) || t.realName !== s.realName)) stop();
+    for (const doc of merge ? [source, target] : [source]) {
+      const m = doc.data();
+      if ((await get(memberIdentityLinkRef(doc.id))).exists ||
+          (await get(bookingDb.collection('memberIdentityClaims').doc(doc.id))).exists) stop();
+      await empty(bookingDb.collection('memberIdentityLinks').where('memberUid', '==', doc.id));
+      if (merge) {
+        if (m.lineUid || m.authUid || m.lineUserId || m.linkedLineUid) stop();
+        const authUser = await admin.auth().getUser(doc.id).catch((e) => {
+          if (e.code !== 'auth/user-not-found') throw e;
+          return null;
+        });
+        if (authUser) stop();
+      }
+    }
+    if (merge) {
+      await empty(finance.where('memberUid', '==', targetUid));
+      const [paid, terms] = await Promise.all([
+        get(finance.where('memberId', '==', targetUid)),
+        get(periods.where('memberUid', '==', targetUid)),
+      ]);
+      if (!paid.size || paid.size !== terms.size || paid.size > 10) stop();
+      const years = new Set();
+      for (const receipt of paid.docs) {
+        const r = receipt.data(), year = financialRecordMembershipYear(r);
+        const matching = terms.docs.filter((doc) => {
+          const p = doc.data();
+          return p.financialRecordId === receipt.id && Number(p.membershipYear) === year &&
+            p.membershipType === 'annual' && ['active', 'scheduled', 'expired'].includes(p.status) &&
+            (!r.membershipPeriodId || r.membershipPeriodId === doc.id);
+        });
+        if (r.type !== 'annual' || (r.status || 'active') !== 'active' ||
+            !year || years.has(year) || !Number.isSafeInteger(r.amount) || r.amount <= 0 ||
+            matching.length !== 1) stop();
+        years.add(year);
+        keep.push({year, amount:r.amount, date:r.date || '', receipt:receipt.id,
+          term:matching[0].id, versions:[receipt.updateTime,matching[0].updateTime]});
+      }
+    }
+    const digest = memberMergeHash({actor:actor.memberUid, action, sourceUid, targetUid,
+      s, t:t || null, keep, versions:[source.updateTime, target?.updateTime || null]});
+    if (mode === 'preview') return {ok:true, action, name:label, sourceUid, targetUid,
+      previewHash:digest, payments:keep.map(({year,amount,date})=>({year,amount,date}))};
+    if (digest !== previewHash || confirmedSuffix !== sourceUid.slice(-5)) {
+      throw new HttpsError('aborted', '預覽或末碼不符，請重新核對');
+    }
+    const now = admin.firestore.Timestamp.now();
+    const changes = [memberMergeChange(source.ref.path, s, {...s, approved:false,
+      updatedAt:now, ...(merge ? {status:'merged', mergedInto:targetUid,
+        mergedAt:now, mergedByUid:actor.memberUid, mergeOperationId:op.id} :
+        {status:'removed', removedAt:now, removalOperationId:op.id})})];
+    if (merge) changes.push(memberMergeChange(target.ref.path, t, {...t,
+      mergedFromUids:[...new Set([...(t.mergedFromUids || []), sourceUid])],
+      lastMergeOperationId:op.id, updatedAt:now}));
+    for (const change of changes) tx.set(bookingDb.doc(change.path), change.after);
+    tx.create(op, {action, status:'completed', sourceUid, targetUid,
+      actorUid:actor.memberUid, createdAt:now, changes});
+    tx.create(audit, {action, operationId:op.id, sourceMemberUid:sourceUid,
+      memberUid:targetUid || sourceUid, actorUid:actor.memberUid, timestamp:now});
+    return {ok:true, action, operationId:op.id};
+  });
+});
 
 exports.previewMemberMerge = onCall({region: 'asia-east1'}, async (request) => {
   await getOwnerMergeActor(request);
@@ -4886,10 +5228,12 @@ function buildMembershipRenewalSpec(input, today = taipeiDateString()) {
   const membershipType = membershipTypeForPlan(plan);
   const membershipYear = Number(input.membershipYear);
   const accountingYear = Number(input.accountingYear);
+  // Preserve the existing range; extend it only from the server's Taipei date.
+  const lastYear = Math.max(2036, Number(today.slice(0, 4)) + 1);
   if (!Number.isInteger(accountingYear) || accountingYear < 2025 ||
-      accountingYear > 2036) throw new Error('invalid_accounting_year');
+      accountingYear > lastYear) throw new Error('invalid_accounting_year');
   if (!Number.isInteger(membershipYear) || membershipYear < 2025 ||
-      membershipYear > 2036) throw new Error('invalid_membership_year');
+      membershipYear > lastYear) throw new Error('invalid_membership_year');
   if (membershipYear !== accountingYear) {
     throw new Error('membership_accounting_year_mismatch');
   }
@@ -4960,7 +5304,7 @@ function assertMembershipManager(
 ) {
   const actorRole = actor.role || '';
   const targetRole = target.role || 'member';
-  if (!ADMIN_ROLES.has(actorRole)) {
+  if (!isEligibleMember(actor) || !ADMIN_ROLES.has(actorRole)) {
     throw new HttpsError('permission-denied', '僅管理員可管理年度會員資格');
   }
   if (!allowSelf && actorUid === targetUid) {
@@ -5422,7 +5766,7 @@ exports.createMembershipRenewal = onCall(
           .where('memberId', '==', memberUid)),
       ]);
       const actor = actorSnap.exists ? actorSnap.data() || {} : {};
-      if (!actorSnap.exists || !ADMIN_ROLES.has(actor.role || '')) {
+      if (!actorSnap.exists || !isEligibleMember(actor) || !ADMIN_ROLES.has(actor.role || '')) {
         throw new HttpsError('permission-denied', '僅管理員可建立會員續會');
       }
       if (operationSnap.exists) {
@@ -5802,34 +6146,43 @@ exports.updateMembershipPeriodClassification = onCall(
   },
 );
 
-exports.backfillMembershipPeriod = onCall(
+// Retire the unsafe implicit-commit entry. Never send previews to the old name.
+exports.backfillMembershipPeriod = onCall({region: 'asia-east1'}, async () => {
+  throw new HttpsError('failed-precondition', '請使用 backfillMembershipPeriodV2 預演');
+});
+
+exports.backfillMembershipPeriodV2 = onCall(
   {region: 'asia-east1'}, async (request) => {
     const identity = await getAuthenticatedMember(request);
+    if (identity.member.role !== 'owner' || !isEligibleMember(identity.member)) {
+      throw new HttpsError('permission-denied', '僅 Owner 可補建會籍');
+    }
     const input = request.data || {};
+    if (!['dryRun', 'commit'].includes(input.mode) || 'dryRun' in input ||
+        (input.mode === 'commit' && typeof input.previewToken !== 'string')) {
+      throw new HttpsError('invalid-argument', '請明示模式，提交需附預演憑證');
+    }
     const recordId = cleanString(input.financialRecordId, 128);
     const plan = cleanString(input.membershipPlan, 30);
-    if (!recordId || !BACKFILL_MEMBERSHIP_PLANS.has(plan)) {
+    if (!recordId || recordId.includes('/') || recordId !== input.financialRecordId || !BACKFILL_MEMBERSHIP_PLANS.has(plan)) {
       throw new HttpsError('invalid-argument', '補登資料不正確');
     }
     const actorUid = identity.memberUid;
     const recordRef = bookingDb.collection('financialRecords').doc(recordId);
     return bookingDb.runTransaction(async (transaction) => {
-      const actorRef = bookingDb.collection('members').doc(actorUid);
-      const [actorSnap, recordSnap] = await Promise.all([
-        transaction.get(actorRef), transaction.get(recordRef),
-      ]);
-      const actor = actorSnap.exists ? actorSnap.data() || {} : {};
-      if (!actorSnap.exists || !ADMIN_ROLES.has(actor.role || '')) {
-        throw new HttpsError('permission-denied', '僅管理員可補登年度分類');
+      const current = await getAuthenticatedMember(request, (ref) => transaction.get(ref));
+      const actor = current.member;
+      if (current.memberUid !== actorUid || actor.role !== 'owner' || !isEligibleMember(actor)) {
+        throw new HttpsError('permission-denied', '僅 Owner 可補建會籍');
       }
+      const recordSnap = await transaction.get(recordRef);
       if (!recordSnap.exists) throw new HttpsError('not-found', '找不到財務紀錄');
       const record = recordSnap.data() || {};
       if ((record.status || 'active') !== 'active' ||
           !['annual', 'monthly'].includes(record.type)) {
         throw new HttpsError('failed-precondition', '僅可補登有效年費／月費紀錄');
       }
-      const year = Number(record.membershipYear || record.billingYear ||
-        String(record.date || '').slice(0, 4));
+      const year = financialRecordMembershipYear(record);
       if (![2026, 2027].includes(year)) {
         throw new HttpsError('failed-precondition', '本功能僅供補登 2026／2027 年資格');
       }
@@ -5837,7 +6190,7 @@ exports.backfillMembershipPeriod = onCall(
         throw new HttpsError('failed-precondition', '銀爸銀媽分類自 2027 年起適用');
       }
       const memberUid = cleanString(record.memberId, 128);
-      if (!memberUid) {
+      if (!memberUid || memberUid !== record.memberId || memberUid.includes('/')) {
         throw new HttpsError('failed-precondition', '原財務紀錄缺少 memberId，請先人工核對');
       }
       const memberRef = bookingDb.collection('members').doc(memberUid);
@@ -5866,10 +6219,34 @@ exports.backfillMembershipPeriod = onCall(
           ['annual', 'monthly'].includes(itemRecord.type) &&
           financialRecordMembershipYear(itemRecord) === year;
       });
-      if (!sourceRecords.length) {
+      if (!sourceRecords.some((item) => item.id === recordId)) {
         throw new HttpsError('failed-precondition', '找不到可佐證的年度繳費紀錄');
       }
       const sourceTypes = new Set(sourceRecords.map((item) => item.data.type));
+      const months = new Set();
+      for (const {data: r} of sourceRecords) {
+        const date = r.accountingDate || r.date;
+        const month = Number(r.billingMonth || String(date).slice(5, 7));
+        const count = Number(r.periodMonths || 1);
+        if (!isIsoDate(date) || !isIsoDate(r.date) || !Number.isFinite(r.amount) ||
+            r.amount <= 0 || !isIsoDate(normaliseExpiryDate(r.membershipExpiry)) ||
+            [r.membershipYear, r.billingYear, r.year, r.accountingDate?.slice(0, 4)]
+              .some((value) => value && Number(value) !== year) ||
+            (r.membershipPlan && r.membershipPlan !== plan)) {
+          throw new HttpsError('failed-precondition', '收據年度、分類、金額或日期需核對');
+        }
+        if (r.type === 'monthly') {
+          if (!Number.isInteger(month) || month < 1 || month > 12 ||
+              !Number.isInteger(count) || count < 1 || count > 12 ||
+              !date.startsWith(year + '-') || normaliseExpiryDate(r.membershipExpiry) < date) {
+            throw new HttpsError('failed-precondition', '月費帳期需核對');
+          }
+          for (let k = month; k < month + count; k++) {
+            if (months.has(k)) throw new HttpsError('failed-precondition', '月費帳期重疊');
+            months.add(k);
+          }
+        }
+      }
       const fingerprints = new Set();
       const suspectedDuplicate = sourceRecords.some((item) => {
         const itemRecord = item.data;
@@ -5913,27 +6290,34 @@ exports.backfillMembershipPeriod = onCall(
         .update(`membership_period_backfill|${periodId}`, 'utf8').digest('hex');
       const operationRef = bookingDb.collection('membershipPeriodOperations')
         .doc(operationId);
-      const [periodSnap, operationSnap] = await Promise.all([
-        transaction.get(periodRef), transaction.get(operationRef),
+      const auditRef = bookingDb.collection('membershipPeriodAuditLogs').doc(operationId);
+      const [periodSnap, operationSnap, auditSnap] = await Promise.all([
+        transaction.get(periodRef), transaction.get(operationRef), transaction.get(auditRef),
       ]);
       if (periodSnap.exists) {
-        const saved = periodSnap.data() || {};
-        const savedIds = (saved.financialRecordIds ||
-          (saved.financialRecordId ? [saved.financialRecordId] : [])).slice().sort();
-        const sourceIds = sourcePayments.map((item) => item.financialRecordId);
-        if (saved.memberUid !== memberUid ||
-            Number(saved.membershipYear) !== year ||
-            saved.membershipPlan !== plan ||
-            JSON.stringify(savedIds) !== JSON.stringify(sourceIds)) {
-          throw new HttpsError('already-exists', '此會員年度資格與預演資料不一致');
-        }
-        return {ok: true, idempotent: true, membershipPeriodId: periodRef.id};
+        throw new HttpsError('already-exists', '此會員年度資格已存在，未建立');
       }
-      if (operationSnap.exists) {
+      if (operationSnap.exists || auditSnap.exists) {
         throw new HttpsError('failed-precondition', '遷移操作已存在但資格文件不存在，請人工確認');
       }
       const startDate = starts[0];
-      const expiryDate = expiries[expiries.length - 1];
+      const last = expiries[expiries.length - 1];
+      const expiryDate = plan === 'monthly' && year === 2026 && last > '2026-12-31' ?
+        '2026-12-31' : last;
+      if (startDate > expiryDate || (plan !== 'monthly' && expiryDate !== year + '-12-31') ||
+          (plan !== 'monthly' && sourceRecords.length !== 1)) {
+        throw new HttpsError('failed-precondition', '年度資格日期或收據筆數需核對');
+      }
+      const intervals = qualificationRecords.map(({data: r}) => [
+        r.accountingDate || r.date, normaliseExpiryDate(r.membershipExpiry),
+      ]).sort();
+      let through = intervals[0][1];
+      for (const [start, end] of intervals.slice(1)) {
+        if (Date.parse(start) - Date.parse(through) > 86400000) {
+          throw new HttpsError('failed-precondition', '月費期間不連續，請人工核對');
+        }
+        if (end > through) through = end;
+      }
       const period = {
         memberUid,
         memberName: cleanString(record.memberNameSnapshot ||
@@ -5961,23 +6345,33 @@ exports.backfillMembershipPeriod = onCall(
         createdByUid: actorUid,
         createdByName: memberDisplayName(actor, actorUid),
       };
-      if (input.dryRun === true) {
-        const [periodsSnap, decisionsSnap] = await Promise.all([
-          transaction.get(bookingDb.collection('membershipPeriods')
-            .where('memberUid', '==', memberUid)),
-          transaction.get(bookingDb.collection('membershipYearDecisions')
-            .where('memberUid', '==', memberUid)),
-        ]);
-        if (!isEligibleMember(member) || suspectedDuplicate || sourceTypes.size !== 1 ||
-            periodsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year) ||
-            decisionsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year &&
-              doc.data().status === 'not_joining')) {
-          throw new HttpsError('failed-precondition', '預演資料有資格、重複繳費或年度決定衝突');
-        }
+      const [periodsSnap, decisionsSnap] = await Promise.all([
+        transaction.get(bookingDb.collection('membershipPeriods')
+          .where('memberUid', '==', memberUid)),
+        transaction.get(bookingDb.collection('membershipYearDecisions')
+          .where('memberUid', '==', memberUid)),
+      ]);
+      if (!isEligibleMember(member) || suspectedDuplicate || sourceTypes.size !== 1 ||
+          periodsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year) ||
+          decisionsSnap.docs.some((doc) => Number(doc.data().membershipYear) === year &&
+            doc.data().status === 'not_joining')) {
+        throw new HttpsError('failed-precondition', '預演資料有資格、重複繳費或年度決定衝突');
+      }
+      const version = (doc) => [doc.id, doc.updateTime || null, doc.data()];
+      const versions = (snap) => snap.docs.slice().sort((x, y) =>
+        x.id.localeCompare(y.id)).map(version);
+      const previewToken = crypto.createHash('sha256').update(JSON.stringify([
+        'backfill-v2', actorUid, recordId, plan, period.status, startDate, expiryDate,
+        version(memberSnap), versions(financeSnap), versions(periodsSnap), versions(decisionsSnap),
+      ])).digest('hex');
+      if (input.mode === 'dryRun') {
         return {
-          ok: true, dryRun: true, membershipPeriodId: periodId, operationId,
+          ok: true, dryRun: true, previewToken, membershipPeriodId: periodId, operationId,
           period: {...period, createdAt: null},
         };
+      }
+      if (input.previewToken !== previewToken) {
+        throw new HttpsError('failed-precondition', '預演資料已變動，請重新預演');
       }
       transaction.create(periodRef, period);
       transaction.create(operationRef, {
@@ -6001,8 +6395,7 @@ exports.backfillMembershipPeriod = onCall(
         createdAt: SERVER_TS(),
       });
       transaction.create(
-        bookingDb.collection('membershipPeriodAuditLogs')
-          .doc(operationId),
+        auditRef,
         membershipPeriodAuditData(
           operationId, 'membership_period_backfilled', periodId, period,
           actorUid, memberDisplayName(actor, actorUid), null,
@@ -6013,6 +6406,11 @@ exports.backfillMembershipPeriod = onCall(
         ),
       );
       return {ok: true, idempotent: false, membershipPeriodId: periodRef.id};
+    }).catch((error) => {
+      if (error.code === 10 || (error.code === 3 && /transaction (lock timeout|is invalid or closed)/i.test(error.message))) {
+        throw new HttpsError('aborted', '交易競爭，請先核對年度資格和操作紀錄，再重新預演');
+      }
+      throw error;
     });
   },
 );
@@ -6034,7 +6432,7 @@ exports.rollbackMembershipPeriodBackfill = onCall(
         transaction.get(operationRef),
       ]);
       const actor = actorSnap.exists ? actorSnap.data() || {} : {};
-      if (!actorSnap.exists || actor.role !== 'owner') {
+      if (!actorSnap.exists || !isEligibleMember(actor) || actor.role !== 'owner') {
         throw new HttpsError('permission-denied', '僅 Owner 可回復年度資格遷移');
       }
       if (!operationSnap.exists) throw new HttpsError('not-found', '找不到遷移操作');
@@ -6052,6 +6450,7 @@ exports.rollbackMembershipPeriodBackfill = onCall(
         .doc(operation.membershipPeriodId || '');
       const periodSnap = await transaction.get(periodRef);
       if (!periodSnap.exists ||
+          !periodSnap.createTime || !periodSnap.updateTime.isEqual(periodSnap.createTime) ||
           (periodSnap.data() || {}).migrationOperationId !== operationId) {
         throw new HttpsError('failed-precondition', '年度資格已變更，停止自動回復');
       }
@@ -6145,3 +6544,216 @@ exports.createManualMember = onCall({ region: 'asia-east1' }, async (request) =>
 //     console.info('[onNewMember] New pending member:', member.displayName);
 //     // TODO: notify admin via LINE Notify or FCM
 //   });
+// Same normalized source on client and server. Never include display-only ledger aliases.
+function monthlyAccountEvidence(uid,year,periods,records,day){
+  const end=year+'-12-31',start=(year+1)+'-01-01';
+  const order=(a,b)=>a.id===b.id?0:a.id<b.id?-1:1;
+  const monthly=p=>p.membershipType==='monthly'||p.membershipPlan==='monthly';
+  const valid=d=>/^\d{4}-\d{2}-\d{2}$/.test(d)&&!isNaN(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d;
+  const recordYear=r=>Number(r.membershipYear||r.billingYear||r.year||String(r.accountingDate||r.date||'').slice(0,4));
+  const ps=periods.filter(p=>p.memberUid===uid&&[year,year+1].includes(Number(p.membershipYear))).sort(order);
+  const rs=records.filter(r=>(r.memberId===uid||r.memberUid===uid)&&['annual','monthly'].includes(r.type)
+    &&[year,year+1].includes(recordYear(r))).map(r=>{const copy={...r};delete copy.member;return copy;}).sort(order);
+  const current=ps.filter(p=>Number(p.membershipYear)===year&&!['cancelled','revoked','resigned'].includes(p.status));
+  const expiry=p=>year===2026&&monthly(p)&&p.expiryDate>end?end:p.expiryDate;
+  const last=current.sort((a,b)=>String(expiry(b)).localeCompare(String(expiry(a))))[0];
+  if(!last||!monthly(last)||!valid(expiry(last))||!expiry(last).startsWith(year+'-')||last.startDate>day||
+      Date.parse(expiry(last))-Date.parse(day)>12*86400000||
+      current.some(p=>!monthly(p)&&p.startDate<=day&&p.expiryDate>=day))return null;
+  const future=ps.filter(p=>Number(p.membershipYear)===year+1);
+  const usable=future.filter(p=>['active','scheduled'].includes(p.status)&&valid(p.startDate)&&valid(p.expiryDate)
+    &&p.startDate<=p.expiryDate&&p.startDate<=(year+1)+'-12-31'&&p.expiryDate>=start
+    &&(monthly(p)||p.membershipType==='annual'||['annual_standard','annual_senior','annual_unclassified'].includes(p.membershipPlan)));
+  const next=usable.find(p=>!monthly(p)&&p.startDate===start&&p.expiryDate===(year+1)+'-12-31')||
+    usable.sort((a,b)=>a.startDate.localeCompare(b.startDate))[0];
+  const active=rs.filter(r=>(r.status||'active')==='active'&&(r.memberId||r.memberUid)===uid);
+  const paid=active.filter(r=>recordYear(r)===year+1);
+  if(!next&&!paid.length||next&&expiry(last)===end&&next.startDate<=start)return null;
+  const warnings=[];
+  if(!next)warnings.push(future.length?'次年收據與會籍狀態不一致':'次年已繳待同步，缺少有效會籍');
+  if(rs.some(r=>[r.year,r.billingYear,r.membershipYear,String(r.accountingDate||'').slice(0,4)].some(y=>y&&Number(y)!==recordYear(r))
+     ||(r.memberId&&r.memberUid&&r.memberId!==r.memberUid)))warnings.push('收據年度或歸戶待查');
+  for(const p of [last,next].filter(Boolean)){
+    const receipts=active.filter(r=>recordYear(r)===Number(p.membershipYear)&&r.type===(monthly(p)?'monthly':'annual'));
+    const ids=[p.financialRecordId,...(p.financialRecordIds||[])].filter(Boolean);
+    if(!receipts.length||ids.some(id=>!receipts.some(r=>r.id===id))||
+        receipts.every(r=>r.membershipPeriodId&&r.membershipPeriodId!==p.id))
+      warnings.push(p.membershipYear+' 收據或對應關係待查');
+  }
+  const summary={year,expiry:expiry(last),nextStart:next?next.startDate:'',warnings,
+    currentCount:active.length-paid.length,nextCount:paid.length,
+    currentAmount:active.filter(r=>recordYear(r)===year).reduce((n,r)=>n+Number(r.amount||0),0),
+    nextAmount:paid.reduce((n,r)=>n+Number(r.amount||0),0)};
+  return {uid,summary,ps,rs};
+}
+
+// Separate audit trail. No client grants, membership/finance changes or booking effects.
+exports.reviewMonthlyAccount = onCall({region:'asia-east1'}, async request=>{
+  const {action,year,uid,revision,version,cursor}=request.data||{};
+  if(!Number.isInteger(year)||year<2026||year>2100||
+      !['list','history','preview','complete','undo'].includes(action))
+    throw new HttpsError('invalid-argument','請確認核對年度與操作');
+  const bucket=bookingDb.collection('monthlyAccountReviews').doc(String(year));
+  const heads=bucket.collection('entries'),events=bucket.collection('events');
+  const stale=()=>{throw new HttpsError('failed-precondition','資料已變更，請重新核對');};
+  return bookingDb.runTransaction(async tx=>{
+    const actor=await getAuthenticatedMember(request,ref=>tx.get(ref));
+    if(!ADMIN_ROLES.has(actor.member.role))throw new HttpsError('permission-denied','僅管理員可核對');
+    if(action==='list'||action==='history'){
+      let query=heads;
+      if(action==='history'){
+        query=events.orderBy('at','desc').limit(31);
+        if(cursor){
+          if(!/^[A-Za-z0-9]{20}$/.test(cursor))stale();
+          const doc=await tx.get(events.doc(cursor));
+          if(!doc.exists)stale();
+          query=query.startAfter(doc);
+        }
+      }
+      const docs=(await tx.get(query)).docs;
+      const more=action==='history'&&docs.length>30;
+      return {cursor:more?docs[29].id:'',rows:(more?docs.slice(0,30):docs).map(doc=>{
+        const {actorUid,at,...rest}=doc.data();
+        return {...rest,at:at.toMillis()};
+      })};
+    }
+    if(typeof uid!=='string'||!uid||uid.includes('/')||uid.length>200)stale();
+    const ref=heads.doc(uid),previous=(await tx.get(ref)).data();
+    if((previous?.revision||'')!==revision)stale();
+    const event=events.doc(),audit={uid,year,revision:event.id,previous:revision,
+      actorUid:actor.memberUid,actorName:cleanString(actor.member.realName||actor.member.displayName,80)||'管理員',
+      action,at:SERVER_TS()};
+    if(action==='undo'){
+      if(previous?.action!=='complete'||version!==previous.version)stale();
+      Object.assign(audit,{version,summary:previous.summary,digest:previous.digest});
+    }else{
+      const today=taipeiDateString();
+      if(Number(today.slice(0,4))!==year)stale();
+      const [member,periods,byId,byUid]=await Promise.all([
+        tx.get(bookingDb.collection('members').doc(uid)),
+        tx.get(bookingDb.collection('membershipPeriods').where('memberUid','==',uid)),
+        tx.get(bookingDb.collection('financialRecords').where('memberId','==',uid)),
+        tx.get(bookingDb.collection('financialRecords').where('memberUid','==',uid)),
+      ]);
+      if(!member.exists||!['active','approved'].includes(member.get('status'))||member.get('mergedInto'))stale();
+      const receipts=new Map([...byId.docs,...byUid.docs].map(doc=>[doc.id,doc]));
+      const data=doc=>({...doc.data(),id:doc.id});
+      const evidence=monthlyAccountEvidence(uid,year,periods.docs.map(data),Array.from(receipts.values(),data),today);
+      if(!evidence)stale();
+      const digest=memberMergeHash(evidence);
+      const stamp=doc=>[doc.id,doc.updateTime.seconds,doc.updateTime.nanoseconds];
+      const current=memberMergeHash([digest,revision,actor.memberUid,member.get('realName')||member.get('displayName')||'',
+        evidence.ps.map(p=>stamp(periods.docs.find(d=>d.id===p.id))),evidence.rs.map(r=>stamp(receipts.get(r.id)))]);
+      if(action==='preview')return {digest,version:current,summary:evidence.summary};
+      if(current!==version||previous?.action==='complete'&&previous.digest===digest)stale();
+      Object.assign(audit,{digest,version,summary:evidence.summary});
+    }
+    tx.create(event,audit);
+    tx.set(ref,audit);
+    return {ok:true,action,revision:event.id};
+  });
+});
+
+// Staff walkthrough only. The ordinary and payment builds must never serve these fixtures.
+const staffReleaseEnabled=true;
+const staffSite='https://chingxin-tennis.web.app';
+function staffReleaseAllowed(request,env) {
+  const project='chingxin-tennis';
+  const token=request.auth?.token;
+  return env.GCLOUD_PROJECT===project && !!env.K_SERVICE &&
+    !env.FUNCTIONS_EMULATOR && !env.FIRESTORE_EMULATOR_HOST && !env.FIREBASE_AUTH_EMULATOR_HOST &&
+    !env.QX_EXTERNAL_STAGE && !env.QX_ECPAY && !env.QX_STAFF_WALKTHROUGH &&
+    request.rawRequest?.headers?.origin===staffSite &&
+    token?.aud===project && token.iss==='https://securetoken.google.com/'+project &&
+    token.sub===request.auth.uid && token.exp>Date.now()/1000;
+}
+if(staffReleaseEnabled){
+  exports.staffWalkthrough = onCall({region:'asia-east1',minInstances:0,maxInstances:1,
+    cors:[staffSite]}, async request => {
+    const denied = () => {throw new HttpsError('permission-denied','目前無法使用');};
+    if(!staffReleaseAllowed(request,process.env))denied();
+    const {auth,data} = request;
+    if (!/^U[0-9a-f]{32}$/.test(auth?.uid || '') ||
+        auth?.token?.firebase?.sign_in_provider !== 'custom' ||
+        !data || typeof data.step !== 'string' || Object.keys(data).join() !== 'step') denied();
+    const now=new Date(),today=taipeiDateString(now),year=Number(today.slice(0,4));
+    const guest=['notice','day','dayReview','dayReceipt','again'].includes(data.step);
+    try {
+      const bearer=/^Bearer (\S+)$/i.exec(request.rawRequest.headers.authorization||'');
+      if(!bearer)denied();
+      const verified=await admin.auth().verifyIdToken(bearer[1],true);
+      if(verified.uid!==auth.uid || verified.role!=='owner' || !['active','approved'].includes(verified.status) ||
+          verified.firebase?.sign_in_provider!=='custom' ||
+         verified.memberUid!==auth.token.memberUid || verified.qxChannel!=='2010122854' ||
+         verified.qxUid!==auth.uid || !Number.isSafeInteger(verified.qxExpiry) ||
+         verified.qxExpiry<=Date.now())denied();
+      await bookingDb.runTransaction(async tx => {
+        const actor = await getAuthenticatedMember(request, ref => tx.get(ref));
+        if (actor.member.role!=='owner' || !isEligibleMember(actor.member) ||
+            actor.memberUid !== auth.token.memberUid || actor.member.approved===false || actor.member.deletedAt ||
+            verified.qxExpiry<=Date.now()) denied();
+        const claim = (await tx.get(bookingDb.collection('memberIdentityClaims').doc(actor.memberUid))).data();
+        if (actor.link || claim) {
+          if (actor.link?.status !== 'active' || actor.link.lineUid !== auth.uid ||
+              actor.link.memberUid !== actor.memberUid || claim?.status !== 'active' ||
+              claim.lineUid !== auth.uid || claim.memberUid !== actor.memberUid) denied();
+        }
+      }, {readOnly:true});
+    } catch { denied(); }
+    // The only inputs are screen identifiers. No member fields are used in the content.
+    const time=today.replaceAll('-','/')+' '+new Intl.DateTimeFormat('zh-TW',{
+      timeZone:'Asia/Taipei',timeStyle:'medium',hourCycle:'h23'}).format(now);
+    const fields=[['您的本名','測試球友'],['您是本會哪位會員的朋友？','測試會員']];
+    const end=data.step==='monthReceipt'?buildMembershipRenewalSpec({
+      membershipPlan:'monthly',membershipYear:year,accountingYear:year,
+      periodMonths:1,accountingDate:today,paymentDate:today},today).membershipExpiry:today;
+    const month=[['月費會員','測試會員丙'],['本期月費','NT$400'],['會費到期日',end.replaceAll('-','/')]];
+    const back=['返回選單','menu'];
+    const pages={
+      menu:['繳費體驗',[],[['會員代繳臨打費','proxyNotice'],['代繳紀錄','groups'],['線上支付明細','ledgerStart'],['月費到期提醒','month']]],
+      notice:['臨打繳費測試',[],[['已閱讀，開始模擬臨打','day'],back]],
+      proxyNotice:['代繳前告知',[],[['已閱讀，模擬會員登入','proxy'],back]],
+      proxy:['會員代繳',[['每人','NT$100'],['台北時間',time]],[['核對代繳金額','proxyReview'],back]],
+      proxyReview:['確認代繳',[['付款會員','測試會員甲']],[['確認模擬付款','proxyReceipt'],['修改人數','proxy']]],
+      proxyReceipt:['代繳測試收據',[['台北時間',time]],[back]],
+      ledgerStart:['線上支付明細',[],[['模擬付款完成','ledgerPaid'],back]],
+      ledgerPaid:['線上支付明細',[],[['模擬收到費稅明細','ledgerPosted'],back]],
+      ledgerPosted:['線上支付明細',[],[['預覽 PDF（全部類別）','ledgerPdf'],['重看付款前','ledgerStart'],back]],
+      ledgerPdf:['合成明細 PDF',[],[['返回明細','ledgerPosted'],back]],
+      groups:['代繳紀錄',[['代繳會員','測試會員甲']],[back]],
+      again:['再次臨打',[['每次','NT$100'],['台北時間',time]],[['確認模擬付款','dayReceipt'],back]],
+      day:['臨打繳費',[['每次','NT$100'],['台北時間',time]],[['核對繳費內容','dayReview'],back]],
+      dayReview:['確認臨打費',[['應付','NT$100'],['建單時間',time]],[['確認模擬付款','dayReceipt'],['返回修改','day']]],
+      dayReceipt:['臨打測試收據',[['模擬已付','NT$100'],['台北時間',time],['收據編號','DEMO-DAY']],[['模擬再次來訪','again'],back]],
+      month:['月費到期提醒',month,[['線上支付','monthReview'],back]],
+      monthReview:['確認本期月費',month,[['確認模擬付款','monthReceipt'],['返回','month']]],
+      monthReceipt:['月費測試收據',[...month,['付款時間',time],['收據編號','DEMO-MONTH']],[back]],
+    };
+    if(!Object.hasOwn(pages,data.step))denied();
+    const [title,rows,actions]=pages[data.step];
+    const buttons=guest?actions.filter(([,next])=>next!=='menu'):actions;
+    const note=['notice','proxyNotice'].includes(data.step)?
+      '高雄市清心網球協會｜請勿輸入真實資料。模擬 LINE 身分、本名、邀請會員本名或代繳人數、交易時間僅供核對與異常追查。姓名相符不表示同意邀請。資料只在本機記憶體供本次操作查看，關閉即清除。可向管理員請求查閱、複製、更正補充、停止蒐集處理利用或刪除。不提供則無法繼續。正式保存期限、地區、對象、第三人告知及聯絡窗口待確認。':
+      data.step==='again'?'已辨識球友。這是新的一筆，請勿重複繳費。':
+      data.step.endsWith('Receipt')?'僅供測試，不是付款或入場證明。':
+      data.step==='day'?'只填範例姓名，限本次體驗使用。關閉即清除。':
+      data.step.endsWith('Review')?'請確認內容。如有付款問題，請聯絡管理員。':'本次使用合成身分，不影響您的會籍。';
+    if(data.step.startsWith('ledger')){
+      const posted=['ledgerPosted','ledgerPdf'].includes(data.step),paid=data.step!=='ledgerStart';
+      const examples=[[400,8,1,0],[500,8,1,5],[100,2,1,1],[100,0,0,1]];
+      const items=examples.map(([gross,fee,tax,people],i)=>{
+        const settled=posted&&i<3;
+        return {id:'DEMO-0'+(4-i),time:today+' '+['12:00','11:00','10:00','09:00'][i],year,
+          membershipYear:people?null:year,type:people?'day_pass':'monthly',people,proxy:people>1,gross,
+          verified:paid,state:settled?'posted':paid?'fees':'draft',
+          ...(settled?{fee,tax,net:gross-fee-tax}:{})};
+      });
+      return {title,rows,buttons,fields:[],items,banner:'測試中｜合成案例，無實際入帳',
+        note:posted?'三筆已入帳，另有一筆待核對。':paid?'已驗付，尚未計入收入。':'付款前 · 四筆示範訂單。'};
+    }
+    return {title,rows,buttons,note,banner:'測試中｜不扣款、不入帳',
+      fields:data.step.startsWith('day')?fields:[],
+      alert:data.step==='month'?'您的會員資格於 '+month[2][1]+' 今日到期。':
+        data.step==='monthReceipt'?'模擬已付款，資格有效至 '+month[2][1]+'。':''};
+  });
+}
