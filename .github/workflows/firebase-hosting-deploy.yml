@@ -1,37 +1,27 @@
-name: Deploy to Firebase Hosting
+name: Offline safety checks
 
 on:
-  push:
-    branches:
-      - main
-      - stable-lucky-7
+  pull_request:
+    branches: [stable-lucky-7, main]
+
+permissions:
+  contents: read
 
 jobs:
-  deploy:
-    runs-on: ubuntu-latest
-
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Firebase Tools
-        run: npm install -g firebase-tools
-
-      # 2026-07-09：改回只部署 hosting。
-      # 原因：CI 的 service account 缺 serviceusage 權限，firestore:rules 部署
-      #       會在 API 檢查階段 403，連帶 hosting 一起失敗（run #40/#41）。
-      #       且依維護政策 rules 變更需經 MK 確認 → rules 一律改用本機
-      #       deploy_rules 腳本手動部署，不走 CI。
-      - name: Deploy to Firebase Hosting
-        env:
-          FIREBASE_SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_CHINGXIN_TENNIS }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check source and synthetic cases
+        shell: bash
         run: |
-          echo "$FIREBASE_SA" > /tmp/firebase-sa.json
-          GOOGLE_APPLICATION_CREDENTIALS=/tmp/firebase-sa.json \
-          firebase deploy --only hosting --project chingxin-tennis 2>&1 | tee /tmp/deploy.log
-          EXIT_CODE=${PIPESTATUS[0]}
-          if grep -q "current active version" /tmp/deploy.log; then
-            echo "Version already active — no new release needed. Treating as success."
-            exit 0
-          fi
-          exit $EXIT_CODE
+          set -euo pipefail
+          node --check functions/index.js
+          node --check lineauth/index.js
+          node functions/booking-holiday-service.test.js
+          node functions/booking-owner-special-conflict.test.js
+          node functions/member-duplicate-detection.test.js
