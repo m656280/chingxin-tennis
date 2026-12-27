@@ -18,15 +18,15 @@ rules_version = '2';
 // 覆蓋 Collections：
 //   members            前端讀寫（LIFF userId = document ID）
 //   bookings           前端讀寫（active / cancelled / void / auto_moved）
-//   financialRecords   前端讀寫（admin only，但目前無法驗證）
-//   announcements      前端讀寫（admin only，但目前無法驗證）
+//   financialRecords   前端讀寫（建立與更新限管理員）
+//   announcements      前端讀寫（建立與更新限管理員）
 //   notifications      前端讀寫（每個使用者看自己的）
 //   duplicateIgnorePairs  前端讀寫（admin finance 工具）
 //   sessions           Admin SDK 寫入（lineauth Cloud Function），前端不讀寫
 //
 // 已知限制（Firebase Auth 整合後移除）：
 //   [L1] 無法驗證呼叫者身份 → 無法實現 isAdmin / isOwner 角色保護
-//   [L2] financialRecords 理應僅 admin 可寫，但目前無法限制
+//   [L2] financialRecords 僅管理員直接讀取，會員使用受限 Callable
 //   [L3] announcements 理應僅 admin 可寫，但目前無法限制
 //   [L4] notifications 理應僅限本人讀取，但目前全開
 //   [L5] bookings.delete 理應僅 owner 可執行，但目前無法限制
@@ -159,12 +159,17 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/members/$(actorMemberId())).data.role;
     }
 
+    function approvedActor() {
+      let actor = get(/databases/$(database)/documents/members/$(actorMemberId())).data;
+      return actor.status in ['approved','active'] && actor.get('mergedInto','') in ['',null];
+    }
+
     function isAdminLike() {
-      return hasActorMember() && actorRole() in ['owner', 'admin'];
+      return hasActorMember() && approvedActor() && actorRole() in ['owner', 'admin'];
     }
 
     function isOwner() {
-      return hasActorMember() && actorRole() == 'owner';
+      return hasActorMember() && approvedActor() && actorRole() == 'owner';
     }
 
     function isViolationNotification(data) {
@@ -180,9 +185,8 @@ service cloud.firestore {
     // sessions  — lineauth Admin SDK 寫入，前端目前不讀取
     // ──────────────────────────────────────────────────────────────────────
     match /sessions/{token} {
-      // Admin SDK bypasses rules; client 無法寫入
-      allow read:   if true;
-      allow write:  if false;
+      // 舊登入回呼由 Admin SDK 寫入，不向用戶端提供憑證。
+      allow read, write: if false;
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -201,7 +205,7 @@ service cloud.firestore {
       // ② 管理員手動建立（無 LINE 會員，memberSource='manual'）：
       //    需 Firebase Auth 登入且 custom token claims role 為 owner/admin，
       //    status 直接為 approved，role 僅限 member/coach（不可建 owner/admin）
-      allow create: if (
+      allow create: if !request.resource.data.keys().hasAny(['returnApplication','returnYears','legacyResignationPreserved']) && (
                       // ① LIFF 自我註冊
                       isSignedIn()
                       && request.auth.uid == userId
@@ -235,13 +239,19 @@ service cloud.firestore {
         || (
           // 教練沿用既有學生認領資料維護權限，但不得修改自身授權欄位。
           userId == actorMemberId()
-          && actorRole() == 'coach'
+          && approvedActor() && actorRole() == 'coach'
           && request.resource.data.diff(resource.data).affectedKeys()
                .hasOnly(['coachStudents', 'updatedAt'])
         )
         || (
           // Admin／Owner 沿用既有會員管理權限與角色階層限制。
           isAdminLike()
+          // Self-service profile updates use the separate restricted branch above.
+          && (isOwner() || !(resource.data.role in ['owner', 'admin']))
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['returnApplication','returnYears','legacyResignationPreserved'])
+          && !(resource.data.get('returnApplication',{}).get('state','') in ['pending','rejected']
+            && request.resource.data.status in ['approved','active','rejected','pending']
+            && request.resource.data.status != resource.data.status)
           && (
             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role'])
             || isSafeMemberRole(request.resource.data.role)
@@ -297,59 +307,38 @@ service cloud.firestore {
     // bookings
     // ──────────────────────────────────────────────────────────────────────
     match /bookings/{bookingId} {
-      // 讀：全員可讀（場地日曆需要顯示所有預約）
-      allow read: if true;
+      // Full booking documents are for approved club accounts, including linked identities.
+      allow read: if hasActorMember() && approvedActor()
+                  && actorRole() in ['owner', 'admin', 'coach', 'member'];
 
       // 建立：統一由 createBooking Callable 驗證會籍期限及硬地使用限制。
       allow create: if false;
 
-      // 更新：Phase 1A 過渡防護。
-      // participants / createdBy / participantCount 與 cancelled 一律改由 Callable 寫入。
-      // 保留 creator/admin 的一般編輯與出席流程。
-      // 參與者異動、owner 修復/作廢統一由 Callable 取得鎖後執行。
-      allow update: if (
-          isSignedIn()
-          && isGeneralBookingDurationAllowed(request.resource.data)
-          && isGeneralScheduleUpdateAllowed()
-          && isTeachingScheduleUpdateAllowed()
-          && isExtensionProtectedUpdateAllowed()
-          && (
-            (
-              (
-                (('createdBy' in resource.data)
-                  && resource.data.createdBy == actorMemberId())
-                || isAdminLike()
-              )
-              && !request.resource.data.diff(resource.data).affectedKeys()
-                    .hasAny([
-                      'date', 'startTime', 'endTime', 'court', 'mode',
-                      'players', 'guests', 'participantCount', 'createdBy', 'status'
-                    ])
-            )
-            || (
-              hasActorMember()
-              && (
-                actorRole() == 'owner'
-                || (
-                  actorRole() == 'coach'
-                  && ('coachId' in resource.data)
-                  && resource.data.coachId == actorMemberId()
-                )
-              )
-              && request.resource.data.diff(resource.data).affectedKeys()
-                   .hasOnly(['attendance', 'updatedAt'])
-            )
-            || (
-              isOwner()
-              && !request.resource.data.diff(resource.data).affectedKeys()
-                    .hasAny([
-                      'date', 'startTime', 'endTime', 'court', 'mode',
-                      'players', 'guests', 'participantCount', 'createdBy',
-                      'status'
-                    ])
-            )
-          )
-        );
+      // Use the stored Taipei start time. Attendance is independent of the edit cutoff.
+      function beforeBookingCutoff() {
+        let start = timestamp.value(resource.data.date + 'T' + resource.data.startTime + ':00Z')
+                    - duration.value(8, 'h');
+        return request.time < start
+          && (isAdminLike() || request.time + duration.value(30, 'm') <= start);
+      }
+      function canRecordAttendance() {
+        return resource.data.get('mode', '') in ['teaching','lesson','coaching','groupClass','group_class']
+          && (isOwner() || (actorRole() == 'coach'
+              && resource.data.get('coachId','') == actorMemberId()))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['attendance','updatedAt']);
+      }
+      allow update: if hasActorMember() && approvedActor()
+        && isGeneralBookingDurationAllowed(request.resource.data)
+        && isGeneralScheduleUpdateAllowed()
+        && isTeachingScheduleUpdateAllowed()
+        && isExtensionProtectedUpdateAllowed()
+        && (canRecordAttendance() || (
+          (resource.data.get('createdBy','') == actorMemberId() || isAdminLike())
+          && resource.data.get('status','active') in ['active','confirmed']
+          && !isExtensionBooking(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title','note','updatedAt'])
+          && beforeBookingCutoff()
+        ));
 
       // 永久刪除保留 owner 現有流程；一般 client 一律拒絕。
       allow delete: if isOwner();
@@ -485,29 +474,73 @@ service cloud.firestore {
     // financialRecords
     // ──────────────────────────────────────────────────────────────────────
     match /financialRecords/{recordId} {
-      // 讀：全員可讀（月費會員看自己的記錄）
-      // TODO [L2]: 改為限制 isAdmin 或 memberId == request.auth.uid 後限制
-      allow read: if !isViolationNotification(resource.data)
-                  || (isSignedIn()
-                      && (resource.data.uid == actorMemberId()
-                          || isAdminLike()));
+      // 會員改由 getMemberFinanceLedger 查當日有效資格，禁止直接下載原始帳本。
+      allow read: if isAdminLike();
 
-      // 建立：驗證必要欄位
-      allow create: if request.resource.data.keys().hasAll(['type', 'amount', 'date', 'status'])
-                    && isValidFinanceType(request.resource.data.type)
-                    && request.resource.data.amount is number
-                    && request.resource.data.amount > 0
-                    && isValidFinanceStatus(request.resource.data.status);
+      function actorName() {
+        return get(/databases/$(database)/documents/members/$(actorMemberId())).data.realName;
+      }
+      function validEntry(d) {
+        return isValidFinanceType(d.type)
+          && d.amount is number && d.amount > 0
+          && d.date is string && d.date.matches('[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])')
+          && d.year is int && d.year >= 2025
+          && (d.year <= 2036 || d.year <= (request.time + duration.value(8, 'h')).year() + 1)
+          && d.accountingDate is string
+          && d.accountingDate.matches(string(d.year) + '-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])')
+          && d.memberId is string && d.note is string
+          && d.memberDisplayName is string && d.memberRealName is string
+          && d.memberNameSnapshot is string
+          && (d.type == 'monthly'
+            ? d.membershipType == 'monthly' && d.periodMonths is int && d.periodMonths > 0 && d.periodMonths <= 12
+              && d.billingMonth is int && d.billingMonth >= 1 && d.billingMonth <= 12
+              && d.billingYear == d.year && d.membershipExpiry is string
+            : d.periodMonths == null && d.billingMonth == null && d.billingYear == null)
+          && (d.type == 'annual'
+            ? d.membershipType == 'annual' && d.membershipYear == d.year && d.membershipExpiry is string
+            : d.membershipYear == null || (d.type == 'monthly' && d.membershipYear == d.year))
+          && (d.type in ['annual','monthly'] || (d.membershipType == '' && d.membershipExpiry in [null,'']));
+      }
+      function editableFields() {
+        return ['type','memberId','memberDisplayName','memberRealName','memberNameSnapshot',
+          'date','accountingDate','year','amount','note','membershipType','membershipYear',
+          'membershipExpiry','periodMonths','billingYear','billingMonth','updatedAt'];
+      }
+      // 收據可能僅由舊會籍反向引用。會費只允許備註，狀態異動統一走交易。
+      function protectedReceipt(d) {
+        return d.type in ['annual','monthly'] || d.keys().hasAny([
+          'membershipPeriodId','renewalOperationId','membershipPeriodIds'
+        ]);
+      }
+      function validEdit(d) {
+        let changed = d.diff(resource.data).affectedKeys();
+        return d.status == resource.data.status && d.updatedAt == request.time
+          && d.updatedByUid == actorMemberId() && d.updatedByName == actorName()
+          && d.note is string
+          && (changed.hasOnly(['note','updatedAt','updatedByUid','updatedByName'])
+            || (!protectedReceipt(resource.data) && !protectedReceipt(d)
+              && changed.hasOnly(editableFields().concat(['updatedByUid','updatedByName']))
+              && validEntry(d)));
+      }
 
-      // 更新：允許（admin 修改金額/作廢/合併等操作）
-      // TODO [L2]: 改為 isAdmin 後限制
-      allow update: if resource.data.status != 'void'
-                    && isValidFinanceStatus(request.resource.data.status)
-                    && request.resource.data.amount is number
-                    && request.resource.data.amount > 0;
+      // 已歸戶的年、月費由續會 Callable 原子建立。
+      allow create: if isAdminLike()
+        && request.resource.data.keys().hasOnly(editableFields().concat(
+          ['status','createdAt','createdByUid','createdByName']))
+        && request.resource.data.status == 'active'
+        && request.resource.data.type in ['annual','monthly','day_pass','donate','expense']
+        && request.resource.data.createdByUid == actorMemberId()
+        && request.resource.data.createdByName == actorName() && actorName() is string && actorName() != ''
+        && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == null
+        && (!(request.resource.data.type in ['annual','monthly']) || request.resource.data.memberId == '')
+        && validEntry(request.resource.data);
+      allow update: if isAdminLike()
+        && resource.data.status in ['active','refund']
+        && request.resource.data.amount is number && request.resource.data.amount > 0
+        && validEdit(request.resource.data);
 
-      // 永久刪除：僅 owner。
-      allow delete: if isOwner();
+      // Owner 由交易檢查作廢狀態、反向引用及稽核後刪除。
+      allow delete: if false;
     }
 
     // 財務恢復 audit：僅 Admin SDK / Callable 可寫。
@@ -576,11 +609,17 @@ service cloud.firestore {
     // duplicateIgnorePairs  — 財務重複比對的例外名單
     // ──────────────────────────────────────────────────────────────────────
     match /duplicateIgnorePairs/{pairId} {
-      allow read:   if true;
-      // 建立：admin 財務工具標記「不是重複」
-      // TODO: 改為 isAdmin 後限制
-      allow create: if request.resource.data.keys().hasAll(['createdAt'])
-                    && request.resource.data.createdAt != null;
+      allow read: if isAdminLike();
+      allow create: if isAdminLike()
+        && request.resource.data.keys().hasOnly(['recordIdA','recordIdB','reason',
+            'ignoredAt','ignoredBy','ignoredByUid','note'])
+        && request.resource.data.ignoredByUid == actorMemberId()
+        && request.resource.data.ignoredBy == get(/databases/$(database)/documents/members/$(actorMemberId())).data.realName
+        && request.resource.data.ignoredAt == request.time
+        && request.resource.data.reason == 'not_duplicate'
+        && request.resource.data.note == ''
+        && request.resource.data.recordIdA is string && request.resource.data.recordIdB is string
+        && request.resource.data.recordIdA != request.resource.data.recordIdB;
       allow update: if false;
       allow delete: if false;
     }

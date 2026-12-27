@@ -253,6 +253,7 @@ exports.lineCallback = onRequest(
 // POST /issueFirebaseToken
 // Body: { accessToken: string }   ← liff.getAccessToken()
 // Response: { customToken: string } | { error: string }
+const {verifyLine}=require('./verify-line');
 exports.issueFirebaseToken = onRequest(
   {
     region: 'asia-east1',
@@ -263,23 +264,19 @@ exports.issueFirebaseToken = onRequest(
       return res.status(405).json({ error: 'method_not_allowed' });
     }
 
+    res.set('Cache-Control','no-store');
+    if(req.get('origin')!=='https://chingxin-tennis.web.app'||Object.keys(req.body||{}).length!==1)
+      return res.status(403).json({error:'invalid_request'});
     const { accessToken } = req.body || {};
     if (!accessToken || typeof accessToken !== 'string' || accessToken.length < 10) {
       return res.status(400).json({ error: 'missing_access_token' });
     }
 
+    let verified;
+    try{verified=await verifyLine(accessToken,'2010122854',fetch);}
+    catch{return res.status(401).json({error:'invalid_access_token'});}
+    const lineUserId=verified.uid;
     try {
-      // ① Verify token with LINE /v2/profile
-      const profileRes = await httpsGetJson('https://api.line.me/v2/profile', accessToken);
-      if (profileRes.status !== 200) {
-        console.warn('[issueFirebaseToken] LINE profile error:', profileRes.status, JSON.stringify(profileRes.data));
-        return res.status(401).json({ error: 'invalid_access_token' });
-      }
-      const lineUserId = profileRes.data.userId;
-      if (!lineUserId) {
-        return res.status(401).json({ error: 'no_user_id' });
-      }
-
       // ② Resolve LINE login identity to the permanent member document.
       const linkSnap = await getDb().collection('memberIdentityLinks')
         .doc(lineUserId).get();
@@ -291,19 +288,13 @@ exports.issueFirebaseToken = onRequest(
       const role   = memberSnap.exists ? (memberSnap.data().role   || 'member')  : 'member';
       const status = memberSnap.exists ? (memberSnap.data().status || 'pending') : 'pending';
 
-      // ③ Issue Firebase Custom Token
-      const customToken = await getAuth().createCustomToken(
-        lineUserId, {role, status, memberUid});
-
-      console.info('[issueFirebaseToken] issued for:', lineUserId,
-        '| memberUid:', memberUid, '| role:', role, '| status:', status);
-      return res.status(200).json({customToken, memberUid});
-
-    } catch (err) {
-      // 完整 stack 進 Functions log；精簡 detail 回傳給前端 STEP3 顯示
-      console.error('[issueFirebaseToken] error:', err.stack || err.message || err);
-      const detail = String((err && err.message) || err).slice(0, 200);
-      return res.status(500).json({ error: 'internal', detail: detail });
+      if(verified.expiry<=Date.now())return res.status(401).json({error:'expired'});
+      const customToken=await getAuth().createCustomToken(lineUserId,{
+        role,status,memberUid,qxChannel:verified.channel,qxUid:lineUserId,qxExpiry:verified.expiry
+      });
+      return res.status(200).json({customToken,memberUid});
+    } catch {
+      return res.status(500).json({error:'internal'});
     }
   }
 );
